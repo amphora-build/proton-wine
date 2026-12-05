@@ -45,7 +45,7 @@
 /* Java peer of the device side. The Amphora SDK provides it (it is not an
  * Activity there); build with -DWINE_JAVA_CLASS=... for another host. */
 #ifndef WINE_JAVA_CLASS
-#define WINE_JAVA_CLASS "app/amphora/sdk/internal/driver/WineDriver"
+#define WINE_JAVA_CLASS "build/amphora/sdk/internal/driver/WineDriver"
 #endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(android);
