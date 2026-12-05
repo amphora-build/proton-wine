@@ -349,7 +349,8 @@ static const JNINativeMethod methods[] =
 
 static const JNINativeMethod optional_methods[] =
 {
-    { "wine_drain_presents", "([J)I", present_drain_jni }
+    { "wine_drain_presents", "([J)I", present_drain_jni },
+    { "wine_pointer_event", "(IIII)Z", pointer_event },
 };
 
 #define DECL_FUNCPTR(f) typeof(f) * p##f = NULL

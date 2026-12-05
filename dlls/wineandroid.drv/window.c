@@ -440,6 +440,93 @@ jboolean relative_motion_event( JNIEnv *env, jobject obj, jint win, jint action,
 
 
 /***********************************************************************
+ *           pointer_event
+ *
+ * Stateless JNI callback for unified absolute move, relative move,
+ * explicit per-button down/up, and proportional wheel events.
+ * Mirrors winewayland.drv: never diffs a global button bitmask and never
+ * piggybacks MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE onto button/wheel events.
+ */
+jboolean pointer_event( JNIEnv *env, jobject obj, jint win, jint type, jint arg1, jint arg2 )
+{
+    union event_data data;
+
+    if (type == ANDROID_POINTER_PROBE) return JNI_TRUE;
+
+    memset( &data, 0, sizeof(data) );
+    data.type = MOTION_EVENT;
+    data.motion.hwnd = LongToHandle( win );
+    data.motion.input.type = INPUT_MOUSE;
+
+    switch (type)
+    {
+    case ANDROID_POINTER_ABS_MOVE:
+        data.motion.input.mi.dx = arg1;
+        data.motion.input.mi.dy = arg2;
+        data.motion.input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+        send_event( &data );
+        return JNI_TRUE;
+
+    case ANDROID_POINTER_REL_MOVE:
+        if (!arg1 && !arg2) return JNI_TRUE;
+        data.motion.input.mi.dx = arg1;
+        data.motion.input.mi.dy = arg2;
+        data.motion.input.mi.dwFlags = MOUSEEVENTF_MOVE;
+        send_event( &data );
+        return JNI_TRUE;
+
+    case ANDROID_POINTER_BUTTON_DOWN:
+    case ANDROID_POINTER_BUTTON_UP:
+    {
+        BOOL down = (type == ANDROID_POINTER_BUTTON_DOWN);
+        switch (arg1)
+        {
+        case ANDROID_BUTTON_PRIMARY:
+            data.motion.input.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+            break;
+        case ANDROID_BUTTON_SECONDARY:
+            data.motion.input.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+            break;
+        case ANDROID_BUTTON_TERTIARY:
+            data.motion.input.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+            break;
+        case ANDROID_BUTTON_BACK:
+            data.motion.input.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+            data.motion.input.mi.mouseData = XBUTTON1;
+            break;
+        case ANDROID_BUTTON_FORWARD:
+            data.motion.input.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+            data.motion.input.mi.mouseData = XBUTTON2;
+            break;
+        default:
+            return JNI_FALSE;
+        }
+        send_event( &data );
+        return JNI_TRUE;
+    }
+
+    case ANDROID_POINTER_WHEEL:
+        if (arg1)
+        {
+            data.motion.input.mi.dwFlags = MOUSEEVENTF_WHEEL;
+            data.motion.input.mi.mouseData = (DWORD)arg1;
+            send_event( &data );
+        }
+        if (arg2)
+        {
+            data.motion.input.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+            data.motion.input.mi.mouseData = (DWORD)arg2;
+            send_event( &data );
+        }
+        return JNI_TRUE;
+
+    default:
+        return JNI_FALSE;
+    }
+}
+
+
+/***********************************************************************
  *           init_event_queue
  */
 static void init_event_queue(void)
@@ -520,7 +607,8 @@ static int process_events( DWORD mask )
             if (event->data.motion.input.mi.dwFlags & (MOUSEEVENTF_LEFTDOWN|MOUSEEVENTF_RIGHTDOWN|
                                                        MOUSEEVENTF_MIDDLEDOWN|MOUSEEVENTF_XDOWN|
                                                        MOUSEEVENTF_LEFTUP|MOUSEEVENTF_RIGHTUP|
-                                                       MOUSEEVENTF_MIDDLEUP|MOUSEEVENTF_XUP))
+                                                       MOUSEEVENTF_MIDDLEUP|MOUSEEVENTF_XUP|
+                                                       MOUSEEVENTF_WHEEL|MOUSEEVENTF_HWHEEL))
             {
                 if (mask & QS_MOUSEBUTTON) break;
             }

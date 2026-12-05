@@ -229,10 +229,31 @@ extern void desktop_changed( JNIEnv *env, jobject obj, jint width, jint height )
 extern void config_changed( JNIEnv *env, jobject obj, jint dpi );
 extern void surface_changed( JNIEnv *env, jobject obj, jint win, jobject surface,
                              jboolean client );
+enum android_pointer_event_type
+{
+    ANDROID_POINTER_PROBE = 0,
+    ANDROID_POINTER_ABS_MOVE = 1,
+    ANDROID_POINTER_REL_MOVE = 2,
+    ANDROID_POINTER_BUTTON_DOWN = 3,
+    ANDROID_POINTER_BUTTON_UP = 4,
+    ANDROID_POINTER_WHEEL = 5,
+};
+
+enum android_pointer_button
+{
+    ANDROID_BUTTON_PRIMARY = 1,
+    ANDROID_BUTTON_SECONDARY = 2,
+    ANDROID_BUTTON_TERTIARY = 3,
+    ANDROID_BUTTON_BACK = 4,
+    ANDROID_BUTTON_FORWARD = 5,
+};
+
 extern jboolean motion_event( JNIEnv *env, jobject obj, jint win, jint action,
                               jint x, jint y, jint state, jint vscroll );
 extern jboolean relative_motion_event( JNIEnv *env, jobject obj, jint win, jint action,
                                        jint dx, jint dy, jint state, jint vscroll );
+extern jboolean pointer_event( JNIEnv *env, jobject obj, jint win, jint type,
+                               jint arg1, jint arg2 );
 extern jboolean keyboard_event( JNIEnv *env, jobject obj, jint win, jint action,
                                 jint keycode, jint state );
 extern jboolean gamepad_connect_jni( JNIEnv *env, jobject obj, jint id, jint vid, jint pid,
