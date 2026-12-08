@@ -2267,6 +2267,9 @@ class StructConversionFunction(object):
                 if any(self.member_needs_copy(ext, m) for m in ext if m.name not in ("sType", "pNext")):
                     body += f"            {in_type} *in_ext = ({in_type} *)in_header;\n"
 
+                if self.direction == Direction.INPUT:
+                    body += "            memset(out_ext, 0, sizeof(*out_ext));\n"
+
                 for m in ext:
                     if m.name == "sType":
                         body += f"            out_ext->sType = {ext.struct_type};\n"
@@ -2493,7 +2496,8 @@ class VkGenerator(object):
 
         f.write("#include \"config.h\"\n\n")
 
-        f.write("#include <stdlib.h>\n\n")
+        f.write("#include <stdlib.h>\n")
+        f.write("#include <string.h>\n\n")
 
         f.write("#include \"vulkan_private.h\"\n\n")
 
