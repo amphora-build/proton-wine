@@ -381,8 +381,12 @@ static void handle_add_device_locked(const struct android_gamepad_msg *msg, int 
 
     if (build_android_report_descriptor(&impl->unix_device, has_rumble))
     {
+        /* impl has not been exposed on device_list yet; unlock android_cs so
+         * android_device_destroy() does not self-deadlock on the non-recursive mutex. */
+        pthread_mutex_unlock(&android_cs);
         impl->unix_device.vtbl->destroy(&impl->unix_device);
         free(impl);
+        pthread_mutex_lock(&android_cs);
         return;
     }
 
