@@ -77,17 +77,19 @@ static void android_drawable_destroy( struct opengl_drawable *base )
 
 void update_gl_drawable( HWND hwnd )
 {
-    /* clear any cached opengl drawable */
-    set_window_opengl_drawable( hwnd, NULL, TRUE );
-    set_window_opengl_drawable( hwnd, NULL, FALSE );
+    /* Proton pin keeps set_window_opengl_drawable private in win32u
+     * (WINE_OPENGL_DRIVER_VERSION 37). Wine master exports it at 41.
+     * Stay on Proton ABI: detach client surfaces then invalidate. */
+    detach_client_surfaces( hwnd );
     NtUserRedrawWindow( hwnd, NULL, 0, RDW_INVALIDATE | RDW_ERASE );
 }
 
-static BOOL android_surface_create( HWND hwnd, int format, struct opengl_drawable **drawable )
+static BOOL android_surface_create( HWND hwnd, BOOL raw, int format, struct opengl_drawable **drawable )
 {
     struct gl_drawable *gl;
 
-    TRACE( "hwnd %p, format %d, drawable %p\n", hwnd, format, drawable );
+    TRACE( "hwnd %p, raw %u, format %d, drawable %p\n", hwnd, raw, format, drawable );
+    (void)raw;
 
     if (*drawable)
     {
