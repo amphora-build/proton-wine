@@ -120,6 +120,7 @@ enum android_ioctl
     IOCTL_SET_POINTER_CAPTURE,
     IOCTL_SET_CLIPBOARD,
     IOCTL_GET_CLIPBOARD,
+    IOCTL_UPDATE_VRAM_STATS,
     NB_IOCTLS
 };
 
@@ -300,7 +301,27 @@ struct ioctl_android_clipboard
     uint32_t            size;
 };
 
+struct ioctl_android_vram_stats
+{
+    struct ioctl_header hdr;
+    uint64_t            current_bytes;
+    uint64_t            peak_bytes;
+};
+
+#define MAX_VRAM_CLIENTS 16
+
+struct host_vram_client
+{
+    int      fd;
+    uint64_t current_bytes;
+};
+
 static int current_ioctl_in_fd = -1;
+static int current_ioctl_client_fd = -1;
+static pthread_mutex_t host_vram_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct host_vram_client host_vram_clients[MAX_VRAM_CLIENTS];
+static uint64_t host_vram_current_bytes = 0;
+static uint64_t host_vram_peak_bytes = 0;
 static pthread_mutex_t host_clipboard_mutex = PTHREAD_MUTEX_INITIALIZER;
 static WCHAR *host_clipboard_buf = NULL;
 static size_t host_clipboard_bytes = 0;
@@ -1175,6 +1196,94 @@ static int getClipboard_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out
     return 0;
 }
 
+static void host_vram_recompute_locked( void )
+{
+    uint64_t total = 0;
+    unsigned int i;
+
+    for (i = 0; i < MAX_VRAM_CLIENTS; i++)
+        if (host_vram_clients[i].fd > 0) total += host_vram_clients[i].current_bytes;
+    host_vram_current_bytes = total;
+    if (total > host_vram_peak_bytes) host_vram_peak_bytes = total;
+}
+
+static void host_vram_client_disconnected( int fd )
+{
+    unsigned int i;
+
+    if (fd <= 0) return;
+    pthread_mutex_lock( &host_vram_mutex );
+    for (i = 0; i < MAX_VRAM_CLIENTS; i++)
+    {
+        if (host_vram_clients[i].fd == fd)
+        {
+            host_vram_clients[i].fd = 0;
+            host_vram_clients[i].current_bytes = 0;
+            host_vram_recompute_locked();
+            break;
+        }
+    }
+    pthread_mutex_unlock( &host_vram_mutex );
+}
+
+static int updateVramStats_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_size, ULONG_PTR *ret_size, int *reply_fd )
+{
+    const struct ioctl_android_vram_stats *req = data;
+    int fd = current_ioctl_client_fd;
+    unsigned int i;
+    int slot = -1;
+
+    if (in_size < sizeof(*req)) return -EINVAL;
+    if (fd <= 0) return 0;
+
+    pthread_mutex_lock( &host_vram_mutex );
+    for (i = 0; i < MAX_VRAM_CLIENTS; i++)
+    {
+        if (host_vram_clients[i].fd == fd)
+        {
+            slot = (int)i;
+            break;
+        }
+        if (slot < 0 && host_vram_clients[i].fd <= 0) slot = (int)i;
+    }
+    if (slot >= 0)
+    {
+        if (req->current_bytes > 0)
+        {
+            host_vram_clients[slot].fd = fd;
+            host_vram_clients[slot].current_bytes = req->current_bytes;
+        }
+        else if (host_vram_clients[slot].fd == fd)
+        {
+            host_vram_clients[slot].fd = 0;
+            host_vram_clients[slot].current_bytes = 0;
+        }
+        host_vram_recompute_locked();
+    }
+    if (req->peak_bytes > host_vram_peak_bytes) host_vram_peak_bytes = req->peak_bytes;
+    pthread_mutex_unlock( &host_vram_mutex );
+    return 0;
+}
+
+jboolean vram_stats_jni( JNIEnv *env, jobject obj, jlongArray out )
+{
+    jlong vals[2];
+    uint64_t cur, peak;
+
+    pthread_mutex_lock( &host_vram_mutex );
+    cur = host_vram_current_bytes;
+    peak = host_vram_peak_bytes;
+    pthread_mutex_unlock( &host_vram_mutex );
+
+    if (out && (*env)->GetArrayLength( env, out ) >= 2)
+    {
+        vals[0] = (jlong)cur;
+        vals[1] = (jlong)peak;
+        (*env)->SetLongArrayRegion( env, out, 0, 2, vals );
+    }
+    return peak > 0 ? JNI_TRUE : JNI_FALSE;
+}
+
 void device_call_gamepad_rumble( JNIEnv *env, int id, int low, int high, int duration_ms )
 {
     static jmethodID method;
@@ -1216,6 +1325,7 @@ static const ioctl_func ioctl_funcs[] =
     setPointerCapture_ioctl,    /* IOCTL_SET_POINTER_CAPTURE */
     setClipboard_ioctl,         /* IOCTL_SET_CLIPBOARD */
     getClipboard_ioctl,         /* IOCTL_GET_CLIPBOARD */
+    updateVramStats_ioctl,      /* IOCTL_UPDATE_VRAM_STATS */
 };
 
 static ALooper *looper;
@@ -1305,8 +1415,10 @@ static int handle_ioctl_message( JNIEnv *env, int fd )
         {
             pthread_mutex_lock( &dispatch_ioctl_lock );
             current_ioctl_in_fd = in_fd;
+            current_ioctl_client_fd = fd;
             status = ioctl_funcs[code]( env, buffer, ret, buf_size, &reply_size, &reply_fd );
             current_ioctl_in_fd = -1;
+            current_ioctl_client_fd = -1;
             if ((*env)->ExceptionCheck( env )) (*env)->ExceptionClear( env );
             if (IOCTL_CREATE_DESKTOP_VIEW == code) /* special case: desktop client */
                 desktop_client_fd = fd;
@@ -1358,6 +1470,7 @@ static int looper_handle_client( int fd, int events, void *data )
 
         if (ret > 0)
         {
+            host_vram_client_disconnected( fd );
             pALooper_removeFd( looper, fd );
             close( fd );
             if (fd == pointer_capture_client_fd)
@@ -2041,6 +2154,16 @@ int ioctl_get_clipboard( WCHAR **out_text, size_t *out_bytes, uint64_t *out_seq 
     }
     if (fd >= 0) close( fd );
     return ret;
+}
+
+int ioctl_update_vram_stats( uint64_t current_bytes, uint64_t peak_bytes )
+{
+    struct ioctl_android_vram_stats req;
+
+    memset( &req, 0, sizeof(req) );
+    req.current_bytes = current_bytes;
+    req.peak_bytes = peak_bytes;
+    return android_ioctl( IOCTL_UPDATE_VRAM_STATS, &req, sizeof(req), NULL, NULL, NULL );
 }
 
 void ANDROID_SetDesktopWindow( HWND hwnd )

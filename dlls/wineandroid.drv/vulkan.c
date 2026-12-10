@@ -106,15 +106,12 @@ static PFN_vkGetPhysicalDeviceProperties host_vkGetPhysicalDeviceProperties;
 static PFN_vkGetPhysicalDeviceFeatures2 host_vkGetPhysicalDeviceFeatures2;
 static PFN_vkGetPhysicalDeviceFeatures2KHR host_vkGetPhysicalDeviceFeatures2KHR;
 
-#define HOST_DEVICE_FUNCS \
-    USE_FUNC(vkAllocateMemory) \
+#define SWAPCHAIN_DEVICE_FUNCS \
     USE_FUNC(vkBindImageMemory) \
     USE_FUNC(vkCreateImage) \
     USE_FUNC(vkCreateSemaphore) \
-    USE_FUNC(vkDestroyDevice) \
     USE_FUNC(vkDestroyImage) \
     USE_FUNC(vkDestroySemaphore) \
-    USE_FUNC(vkFreeMemory) \
     USE_FUNC(vkGetAndroidHardwareBufferPropertiesANDROID) \
     USE_FUNC(vkGetSemaphoreFdKHR) \
     USE_FUNC(vkImportFenceFdKHR) \
@@ -122,22 +119,52 @@ static PFN_vkGetPhysicalDeviceFeatures2KHR host_vkGetPhysicalDeviceFeatures2KHR;
     USE_FUNC(vkQueueSubmit) \
     USE_FUNC(vkQueueWaitIdle)
 
+#define VRAM_SLOT_EMPTY     ((uint64_t)0)
+#define VRAM_SLOT_TOMBSTONE (~(uint64_t)0)
+#define VRAM_TABLE_INIT_CAP 256u
+#define VRAM_TABLE_MAX_CAP  (1u << 20)
+#define VRAM_IPC_DELTA_BYTES (4ULL * 1024ULL * 1024ULL)
+#define VRAM_IPC_INTERVAL_NS (250LL * 1000000LL)
+
+struct vram_slot
+{
+    uint64_t handle;
+    uint64_t size;
+};
+
 struct device
 {
-    struct list     entry;
-    VkDevice        handle;
-    uint32_t        vendor_id;
-    BOOL            has_present_wait;
-    BOOL            has_present_wait2;
-    pthread_mutex_t present_lock;
-    VkSemaphore     present_done;   /* signaled by the submit a present makes, exported as a sync file */
+    struct list       entry;
+    VkDevice          handle;
+    uint32_t          vendor_id;
+    BOOL              has_swapchain;
+    BOOL              has_present_wait;
+    BOOL              has_present_wait2;
+    pthread_mutex_t   present_lock;
+    VkSemaphore       present_done;   /* signaled by the submit a present makes, exported as a sync file */
+    pthread_mutex_t   mem_lock;
+    struct vram_slot *mem_table;
+    uint32_t          mem_cap;
+    uint32_t          mem_count;
+    uint32_t          mem_tombstones;
+    uint64_t          alloc_bytes;
+    PFN_vkAllocateMemory p_vkAllocateMemory;
+    PFN_vkFreeMemory     p_vkFreeMemory;
+    PFN_vkDestroyDevice  p_vkDestroyDevice;
 #define USE_FUNC(name) PFN_##name p_##name;
-    HOST_DEVICE_FUNCS
+    SWAPCHAIN_DEVICE_FUNCS
 #undef USE_FUNC
 };
 
 static struct list devices = LIST_INIT( devices );
 static pthread_mutex_t devices_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t vram_report_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t vram_current_bytes = 0;
+static uint64_t vram_peak_bytes = 0;
+static uint64_t vram_last_reported_bytes = 0;
+static uint64_t vram_last_reported_peak = 0;
+static int64_t  vram_last_report_ns = 0;
+static BOOL     vram_ipc_disabled = FALSE;
 
 enum image_state
 {
@@ -1187,65 +1214,299 @@ static VkResult android_vkCreateDevice( VkPhysicalDevice physical_device, const 
     while (stripped_count--) *stripped[stripped_count].link = stripped[stripped_count].node;
     free( names );
     free( host );
-    if (res || !swapchain) return res;
+    if (res) return res;
 
-    if (!(device = calloc( 1, sizeof(*device) ))) goto failed;
+    if (!(device = calloc( 1, sizeof(*device) ))) return VK_SUCCESS;
     device->handle = *ret;
-    device->has_present_wait = has_present_wait;
-    device->has_present_wait2 = has_present_wait2;
+    device->p_vkAllocateMemory = (void *)host_vkGetDeviceProcAddr( device->handle, "vkAllocateMemory" );
+    device->p_vkFreeMemory = (void *)host_vkGetDeviceProcAddr( device->handle, "vkFreeMemory" );
+    device->p_vkDestroyDevice = (void *)host_vkGetDeviceProcAddr( device->handle, "vkDestroyDevice" );
+    pthread_mutex_init( &device->mem_lock, NULL );
     if (host_vkGetPhysicalDeviceProperties)
     {
         VkPhysicalDeviceProperties props;
         host_vkGetPhysicalDeviceProperties( physical_device, &props );
         device->vendor_id = props.vendorID;
     }
-#define USE_FUNC(name) \
-    if (!(device->p_##name = (void *)host_vkGetDeviceProcAddr( device->handle, #name ))) \
-    { \
-        ERR( "host device has no %s\n", #name ); \
-        goto failed; \
-    }
-    HOST_DEVICE_FUNCS
-#undef USE_FUNC
 
-    export_info.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-    if ((res = device->p_vkCreateSemaphore( device->handle, &semaphore_info, NULL, &device->present_done )))
+    if (swapchain)
     {
-        ERR( "no exportable semaphore, res %d\n", res );
-        goto failed;
+        BOOL swapchain_ok = TRUE;
+#define USE_FUNC(name) \
+        if (!(device->p_##name = (void *)host_vkGetDeviceProcAddr( device->handle, #name ))) \
+        { \
+            ERR( "host device has no %s\n", #name ); \
+            swapchain_ok = FALSE; \
+        }
+        SWAPCHAIN_DEVICE_FUNCS
+#undef USE_FUNC
+        if (swapchain_ok && device->p_vkAllocateMemory && device->p_vkFreeMemory)
+        {
+            export_info.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+            if (!(res = device->p_vkCreateSemaphore( device->handle, &semaphore_info, NULL, &device->present_done )))
+            {
+                device->has_swapchain = TRUE;
+                device->has_present_wait = has_present_wait;
+                device->has_present_wait2 = has_present_wait2;
+                pthread_mutex_init( &device->present_lock, NULL );
+            }
+            else
+            {
+                ERR( "no exportable semaphore, res %d\n", res );
+            }
+        }
     }
-    pthread_mutex_init( &device->present_lock, NULL );
 
     pthread_mutex_lock( &devices_lock );
     list_add_tail( &devices, &device->entry );
     pthread_mutex_unlock( &devices_lock );
-    TRACE( "device %p with swapchain support (present_wait=%u present_wait2=%u)\n",
-           device->handle, device->has_present_wait, device->has_present_wait2 );
+    TRACE( "device %p (swapchain=%u present_wait=%u present_wait2=%u)\n",
+           device->handle, device->has_swapchain, device->has_present_wait, device->has_present_wait2 );
     return VK_SUCCESS;
+}
 
-failed:
-    /* the device works, only presenting will not: creating a swapchain fails */
-    free( device );
-    return VK_SUCCESS;
+static int64_t vram_monotonic_ns( void )
+{
+    struct timespec ts;
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static void vram_report_delta( int64_t delta_bytes, BOOL force_report )
+{
+    uint64_t send_cur = 0, send_peak = 0;
+    BOOL should_send = FALSE;
+
+    pthread_mutex_lock( &vram_report_lock );
+    if (delta_bytes > 0)
+    {
+        vram_current_bytes += (uint64_t)delta_bytes;
+        if (vram_current_bytes > vram_peak_bytes) vram_peak_bytes = vram_current_bytes;
+    }
+    else if (delta_bytes < 0)
+    {
+        uint64_t sub = (uint64_t)(-delta_bytes);
+        vram_current_bytes = (sub >= vram_current_bytes) ? 0 : (vram_current_bytes - sub);
+    }
+
+    if (!vram_ipc_disabled &&
+        (vram_current_bytes != vram_last_reported_bytes || vram_peak_bytes != vram_last_reported_peak))
+    {
+        uint64_t diff = vram_current_bytes > vram_last_reported_bytes
+                            ? (vram_current_bytes - vram_last_reported_bytes)
+                            : (vram_last_reported_bytes - vram_current_bytes);
+        int64_t now_ns = vram_monotonic_ns();
+        if (force_report || vram_current_bytes == 0 || diff >= VRAM_IPC_DELTA_BYTES ||
+            (now_ns - vram_last_report_ns) >= VRAM_IPC_INTERVAL_NS)
+        {
+            send_cur = vram_current_bytes;
+            send_peak = vram_peak_bytes;
+            vram_last_reported_bytes = send_cur;
+            vram_last_reported_peak = send_peak;
+            vram_last_report_ns = now_ns;
+            should_send = TRUE;
+        }
+    }
+    pthread_mutex_unlock( &vram_report_lock );
+
+    if (should_send)
+    {
+        int ret = ioctl_update_vram_stats( send_cur, send_peak );
+        if (ret == -ECONNREFUSED || ret == -ENOENT)
+        {
+            pthread_mutex_lock( &vram_report_lock );
+            vram_ipc_disabled = TRUE;
+            pthread_mutex_unlock( &vram_report_lock );
+        }
+    }
+}
+
+static inline uint32_t vram_hash_idx( uint64_t handle, uint32_t mask )
+{
+    return (uint32_t)((handle * 11400714819323198485ULL) >> 32) & mask;
+}
+
+static BOOL vram_table_rehash_locked( struct device *device, uint32_t new_cap )
+{
+    struct vram_slot *fresh;
+    uint32_t i, mask;
+
+    if (new_cap > VRAM_TABLE_MAX_CAP) return FALSE;
+    if (!(fresh = calloc( new_cap, sizeof(*fresh) ))) return FALSE;
+    mask = new_cap - 1;
+    for (i = 0; i < device->mem_cap; i++)
+    {
+        uint64_t h = device->mem_table[i].handle;
+        uint32_t idx;
+        if (h == VRAM_SLOT_EMPTY || h == VRAM_SLOT_TOMBSTONE) continue;
+        idx = vram_hash_idx( h, mask );
+        while (fresh[idx].handle != VRAM_SLOT_EMPTY) idx = (idx + 1) & mask;
+        fresh[idx] = device->mem_table[i];
+    }
+    free( device->mem_table );
+    device->mem_table = fresh;
+    device->mem_cap = new_cap;
+    device->mem_tombstones = 0;
+    return TRUE;
+}
+
+static int64_t vram_track_alloc( struct device *device, uint64_t handle, uint64_t size )
+{
+    uint32_t mask, idx, first_tomb = UINT32_MAX;
+    int64_t delta = 0;
+
+    if (handle == VRAM_SLOT_EMPTY || handle == VRAM_SLOT_TOMBSTONE || !size) return 0;
+
+    pthread_mutex_lock( &device->mem_lock );
+    if (!device->mem_cap)
+    {
+        if (!vram_table_rehash_locked( device, VRAM_TABLE_INIT_CAP )) goto done;
+    }
+    else if ((uint64_t)(device->mem_count + device->mem_tombstones + 1) * 10 >= (uint64_t)device->mem_cap * 7)
+    {
+        uint32_t target = ((uint64_t)device->mem_count * 10 >= (uint64_t)device->mem_cap * 5)
+                              ? (device->mem_cap * 2)
+                              : device->mem_cap;
+        if (!vram_table_rehash_locked( device, target ) &&
+            device->mem_count + device->mem_tombstones + 1 >= device->mem_cap)
+            goto done;
+    }
+
+    mask = device->mem_cap - 1;
+    idx = vram_hash_idx( handle, mask );
+    for (;;)
+    {
+        uint64_t cur = device->mem_table[idx].handle;
+        if (cur == handle)
+        {
+            uint64_t old = device->mem_table[idx].size;
+            device->mem_table[idx].size = size;
+            device->alloc_bytes = device->alloc_bytes - old + size;
+            delta = (int64_t)size - (int64_t)old;
+            goto done;
+        }
+        if (cur == VRAM_SLOT_TOMBSTONE)
+        {
+            if (first_tomb == UINT32_MAX) first_tomb = idx;
+        }
+        else if (cur == VRAM_SLOT_EMPTY)
+        {
+            uint32_t dst = (first_tomb != UINT32_MAX) ? first_tomb : idx;
+            if (first_tomb != UINT32_MAX) device->mem_tombstones--;
+            device->mem_table[dst].handle = handle;
+            device->mem_table[dst].size = size;
+            device->mem_count++;
+            device->alloc_bytes += size;
+            delta = (int64_t)size;
+            goto done;
+        }
+        idx = (idx + 1) & mask;
+    }
+
+done:
+    pthread_mutex_unlock( &device->mem_lock );
+    return delta;
+}
+
+static uint64_t vram_track_free( struct device *device, uint64_t handle )
+{
+    uint32_t mask, idx, probed = 0;
+    uint64_t freed = 0;
+
+    if (handle == VRAM_SLOT_EMPTY || handle == VRAM_SLOT_TOMBSTONE) return 0;
+
+    pthread_mutex_lock( &device->mem_lock );
+    if (!device->mem_cap) goto done;
+    mask = device->mem_cap - 1;
+    idx = vram_hash_idx( handle, mask );
+    while (probed++ < device->mem_cap)
+    {
+        uint64_t cur = device->mem_table[idx].handle;
+        if (cur == VRAM_SLOT_EMPTY) break;
+        if (cur == handle)
+        {
+            freed = device->mem_table[idx].size;
+            device->mem_table[idx].handle = VRAM_SLOT_TOMBSTONE;
+            device->mem_table[idx].size = 0;
+            device->mem_count--;
+            device->mem_tombstones++;
+            device->alloc_bytes = (freed >= device->alloc_bytes) ? 0 : (device->alloc_bytes - freed);
+            break;
+        }
+        idx = (idx + 1) & mask;
+    }
+
+done:
+    pthread_mutex_unlock( &device->mem_lock );
+    return freed;
+}
+
+static VkResult android_vkAllocateMemory( VkDevice handle, const VkMemoryAllocateInfo *alloc_info,
+                                          const VkAllocationCallbacks *allocator, VkDeviceMemory *memory )
+{
+    struct device *device = find_device( handle );
+    PFN_vkAllocateMemory fn = device ? device->p_vkAllocateMemory : NULL;
+    VkResult res;
+
+    if (!fn) fn = (void *)host_vkGetDeviceProcAddr( handle, "vkAllocateMemory" );
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    res = fn( handle, alloc_info, allocator, memory );
+    if (res == VK_SUCCESS && device && alloc_info && memory && *memory && alloc_info->allocationSize)
+    {
+        int64_t delta = vram_track_alloc( device, (uint64_t)(UINT_PTR)*memory, (uint64_t)alloc_info->allocationSize );
+        if (delta) vram_report_delta( delta, FALSE );
+    }
+    return res;
+}
+
+static void android_vkFreeMemory( VkDevice handle, VkDeviceMemory memory, const VkAllocationCallbacks *allocator )
+{
+    struct device *device = find_device( handle );
+    PFN_vkFreeMemory fn = device ? device->p_vkFreeMemory : NULL;
+
+    if (!fn) fn = (void *)host_vkGetDeviceProcAddr( handle, "vkFreeMemory" );
+    if (device && memory != VK_NULL_HANDLE)
+    {
+        uint64_t freed = vram_track_free( device, (uint64_t)(UINT_PTR)memory );
+        if (freed) vram_report_delta( -(int64_t)freed, FALSE );
+    }
+    if (fn) fn( handle, memory, allocator );
 }
 
 static void android_vkDestroyDevice( VkDevice handle, const VkAllocationCallbacks *allocator )
 {
-    PFN_vkDestroyDevice destroy;
+    PFN_vkDestroyDevice destroy = NULL;
     struct device *device;
 
     if (!handle) return;
-    destroy = (void *)host_vkGetDeviceProcAddr( handle, "vkDestroyDevice" );
 
     if ((device = find_device( handle )))
     {
+        uint64_t leftover;
+
         pthread_mutex_lock( &devices_lock );
         list_remove( &device->entry );
         pthread_mutex_unlock( &devices_lock );
-        device->p_vkDestroySemaphore( handle, device->present_done, NULL );
-        pthread_mutex_destroy( &device->present_lock );
+
+        pthread_mutex_lock( &device->mem_lock );
+        leftover = device->alloc_bytes;
+        device->alloc_bytes = 0;
+        free( device->mem_table );
+        device->mem_table = NULL;
+        device->mem_cap = 0;
+        pthread_mutex_unlock( &device->mem_lock );
+        vram_report_delta( -(int64_t)leftover, TRUE );
+        pthread_mutex_destroy( &device->mem_lock );
+
+        destroy = device->p_vkDestroyDevice;
+        if (device->has_swapchain)
+        {
+            device->p_vkDestroySemaphore( handle, device->present_done, NULL );
+            pthread_mutex_destroy( &device->present_lock );
+        }
         free( device );
     }
+    if (!destroy) destroy = (void *)host_vkGetDeviceProcAddr( handle, "vkDestroyDevice" );
     if (destroy) destroy( handle, allocator );
 }
 
@@ -1872,7 +2133,7 @@ static VkResult android_vkCreateSwapchainKHR( VkDevice handle, const VkSwapchain
            info->imageExtent.width, info->imageExtent.height, info->imageFormat, info->minImageCount, info->presentMode,
            info->imageUsage, info->flags, old );
 
-    if (!device)
+    if (!device || !device->has_swapchain)
     {
         ERR( "device %p cannot present\n", handle );
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -2502,6 +2763,8 @@ entry_points[] =
     {"vkGetPhysicalDeviceSurfacePresentModesKHR", android_vkGetPhysicalDeviceSurfacePresentModesKHR},
     {"vkGetPhysicalDevicePresentRectanglesKHR", android_vkGetPhysicalDevicePresentRectanglesKHR},
     {"vkDestroyDevice", android_vkDestroyDevice, NULL, TRUE},
+    {"vkAllocateMemory", android_vkAllocateMemory, NULL, TRUE},
+    {"vkFreeMemory", android_vkFreeMemory, NULL, TRUE},
     {"vkGetDeviceGroupPresentCapabilitiesKHR", android_vkGetDeviceGroupPresentCapabilitiesKHR, NULL, TRUE},
     {"vkGetDeviceGroupSurfacePresentModesKHR", android_vkGetDeviceGroupSurfacePresentModesKHR, NULL, TRUE},
     {"vkCreateSwapchainKHR", android_vkCreateSwapchainKHR, NULL, TRUE},

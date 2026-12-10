@@ -120,6 +120,7 @@ extern int ioctl_present_connect( HWND hwnd );
 extern int ioctl_set_pointer_capture( BOOL capture );
 extern int ioctl_set_clipboard( const WCHAR *text, size_t bytes );
 extern int ioctl_get_clipboard( WCHAR **out_text, size_t *out_bytes, uint64_t *out_seq );
+extern int ioctl_update_vram_stats( uint64_t current_bytes, uint64_t peak_bytes );
 extern void device_call_gamepad_rumble( JNIEnv *env, int id, int low, int high, int duration_ms );
 extern void device_call_frame_presented( JNIEnv *env );
 
@@ -228,6 +229,7 @@ extern void update_keyboard_lock_state( WORD vkey, UINT state );
 extern void looper_init( JNIEnv *env, jobject obj );
 extern void wine_init_jni( JNIEnv *env, jobject obj );
 extern jint present_drain_jni( JNIEnv *env, jobject obj, jlongArray out );
+extern jboolean vram_stats_jni( JNIEnv *env, jobject obj, jlongArray out );
 extern void desktop_changed( JNIEnv *env, jobject obj, jint width, jint height );
 extern void config_changed( JNIEnv *env, jobject obj, jint dpi );
 extern void clipboard_changed_jni( JNIEnv *env, jobject obj, jstring text );

@@ -419,6 +419,7 @@ static const JNINativeMethod optional_methods[] =
     { "wine_drain_presents", "([J)I", present_drain_jni },
     { "wine_pointer_event", "(IIII)Z", pointer_event },
     { "wine_clipboard_changed", "(Ljava/lang/String;)V", clipboard_changed_jni },
+    { "wine_get_vram_stats", "([J)Z", vram_stats_jni },
 };
 
 #define DECL_FUNCPTR(f) typeof(f) * p##f = NULL
