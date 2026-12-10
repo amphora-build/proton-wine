@@ -269,33 +269,99 @@ LONG ANDROID_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, H
 
 
 /***********************************************************************
+ *           get_display_frequency
+ */
+static DWORD get_display_frequency( void )
+{
+    const char *env = getenv( "WINE_ANDROID_DISPLAY_HZ" );
+    char *end = NULL;
+    long hz;
+
+    if (!env || !env[0]) env = getenv( "WINE_ANDROID_FRAME_RATE" );
+    if (env && env[0])
+    {
+        hz = strtol( env, &end, 10 );
+        if (end && *end == '\0' && hz >= 24 && hz <= 240)
+            return (DWORD)hz;
+    }
+    return 60;
+}
+
+
+/***********************************************************************
  *           ANDROID_UpdateDisplayDevices
  */
 UINT ANDROID_UpdateDisplayDevices( const struct gdi_device_manager *device_manager, void *param )
 {
     static const DWORD source_flags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE | DISPLAY_DEVICE_VGA_COMPATIBLE;
+    static const struct { unsigned int w, h; } standard_res[] =
+    {
+        { 2560, 1440 },
+        { 1920, 1200 },
+        { 1920, 1080 },
+        { 1600, 900 },
+        { 1440, 900 },
+        { 1366, 768 },
+        { 1280, 800 },
+        { 1280, 720 },
+        { 1024, 768 },
+        { 800, 600 },
+        { 640, 480 },
+    };
     struct pci_id pci_id = {0};
     struct gdi_monitor gdi_monitor =
     {
         .rc_monitor = virtual_screen_rect,
         .rc_work = monitor_rc_work,
     };
-    const DEVMODEW mode =
-    {
-        .dmSize = sizeof(mode),
-        .dmFields = DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL |
-                    DM_DISPLAYFLAGS | DM_DISPLAYFREQUENCY,
-        .dmBitsPerPel = screen_bpp, .dmPelsWidth = screen_width, .dmPelsHeight = screen_height, .dmDisplayFrequency = 60,
-    };
+    DWORD hz = get_display_frequency();
+    DEVMODEW modes[ARRAY_SIZE(standard_res) * 2 + 2];
+    DEVMODEW current;
+    unsigned int i, count = 0;
     UINT dpi = NtUserGetSystemDpiForProcess( NULL );
-    DEVMODEW current = mode;
+
+    memset( &current, 0, sizeof(current) );
+    current.dmSize = sizeof(current);
+    current.dmFields = DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL |
+                       DM_DISPLAYFLAGS | DM_DISPLAYFREQUENCY | DM_POSITION;
+    current.dmBitsPerPel = screen_bpp;
+    current.dmPelsWidth = screen_width;
+    current.dmPelsHeight = screen_height;
+    current.dmDisplayFrequency = hz;
+
+    modes[count] = current;
+    modes[count].dmFields &= ~DM_POSITION;
+    count++;
+
+    if (hz != 60)
+    {
+        modes[count] = modes[0];
+        modes[count].dmDisplayFrequency = 60;
+        count++;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(standard_res); i++)
+    {
+        unsigned int w = standard_res[i].w, h = standard_res[i].h;
+        if (w > screen_width || h > screen_height) continue;
+        if (w == screen_width && h == screen_height) continue;
+        modes[count] = modes[0];
+        modes[count].dmPelsWidth = w;
+        modes[count].dmPelsHeight = h;
+        modes[count].dmDisplayFrequency = hz;
+        count++;
+        if (hz != 60)
+        {
+            modes[count] = modes[count - 1];
+            modes[count].dmDisplayFrequency = 60;
+            count++;
+        }
+    }
 
     device_manager->add_gpu( NULL, &pci_id, NULL, param );
     device_manager->add_source( "Default", source_flags, dpi, param );
     device_manager->add_monitor( &gdi_monitor, param );
-
-    current.dmFields |= DM_POSITION;
-    device_manager->add_modes( &current, 1, &mode, param );
+    device_manager->add_modes( &current, count, modes, param );
 
     return STATUS_SUCCESS;
 }

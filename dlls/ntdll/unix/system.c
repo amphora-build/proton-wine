@@ -3318,28 +3318,33 @@ static BOOL get_tz_info_from_zoneinfo_name( RTL_DYNAMIC_TIME_ZONE_INFORMATION *t
         'T','Z',' ','M','a','p','p','i','n','g',
         0 };
 
-    const char *tzinfo_dir = getenv( "TZDIR" );
     UNICODE_STRING key_name, win_name;
     WCHAR nameW[64], win_nameW[64];
     OBJECT_ATTRIBUTES attr;
-    char buf[MAX_PATH];
     HANDLE key;
     BOOL ret;
-    FILE *f;
 
     TRACE( "name %s.\n", debugstr_a( name ));
 
     if (strlen(name) >= ARRAY_SIZE(nameW)) return FALSE;
 
-    if (!tzinfo_dir) tzinfo_dir = default_tzinfo_dir;
-    snprintf( buf, sizeof(buf), "%s/%s", tzinfo_dir, name );
-
-    if (!(f = fopen( buf, "r" )))
+#ifndef __ANDROID__
     {
-        WARN( "Could not open %s.\n", debugstr_a( buf ));
-        return FALSE;
+        const char *tzinfo_dir = getenv( "TZDIR" );
+        char buf[MAX_PATH];
+        FILE *f;
+
+        if (!tzinfo_dir) tzinfo_dir = default_tzinfo_dir;
+        snprintf( buf, sizeof(buf), "%s/%s", tzinfo_dir, name );
+
+        if (!(f = fopen( buf, "r" )))
+        {
+            WARN( "Could not open %s.\n", debugstr_a( buf ));
+            return FALSE;
+        }
+        fclose( f );
     }
-    fclose( f );
+#endif
 
     init_unicode_string( &key_name, wine_tz_map );
     InitializeObjectAttributes( &attr, &key_name, 0, NULL, NULL );
