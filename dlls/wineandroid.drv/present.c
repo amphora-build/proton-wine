@@ -502,29 +502,24 @@ static void handle_frame( struct presenter *presenter, const struct present_mess
     presenter->waiting = frame;
 }
 
-static int handle_create( struct presenter *presenter, const struct present_message *msg )
+static int handle_create( struct presenter *presenter, const struct present_message *msg,
+                          AHardwareBuffer *buffers[PRESENT_MAX_IMAGES] )
 {
     struct swapchain *swapchain;
-    int i, ret;
+    int i;
 
     if (msg->count < 1 || msg->count > PRESENT_MAX_IMAGES || msg->swapchain <= 0 || find_swapchain( presenter, msg->swapchain ))
-        return -1;
+        goto fail;
     if (!(swapchain = find_swapchain( presenter, 0 )))
     {
         LOG( ERROR, "%p: more than %d swapchains", presenter->hwnd, MAX_SWAPCHAINS );
-        return -1;
+        goto fail;
     }
 
-    /* each buffer is one packet, sent right behind the message that announced them */
     for (i = 0; i < msg->count; i++)
     {
-        if ((ret = pAHardwareBuffer_recvHandleFromUnixSocket( presenter->socket, &swapchain->buffers[i] )))
-        {
-            LOG( ERROR, "%p: image %d of %d not received: %d", presenter->hwnd, i, msg->count, ret );
-            swapchain->count = i;
-            release_swapchain( swapchain );
-            return -1;
-        }
+        swapchain->buffers[i] = buffers[i];
+        buffers[i] = NULL;
     }
     swapchain->id = msg->swapchain;
     swapchain->count = msg->count;
@@ -534,6 +529,14 @@ static int handle_create( struct presenter *presenter, const struct present_mess
     LOG( INFO, "%p: swapchain %d, %d images %dx%d, flags %#x", presenter->hwnd, msg->swapchain, msg->count,
          msg->width, msg->height, msg->flags );
     return 0;
+
+fail:
+    for (i = 0; i < msg->count && i < PRESENT_MAX_IMAGES; i++)
+    {
+        if (buffers[i]) pAHardwareBuffer_release( buffers[i] );
+        buffers[i] = NULL;
+    }
+    return -1;
 }
 
 static void handle_destroy( struct presenter *presenter, const struct present_message *msg )
@@ -599,16 +602,42 @@ static void *presenter_thread( void *arg )
             (void)r;
             if (!(pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
         }
-        if (present_recv( presenter->socket, &msg, &fd, FALSE ) != 1) break;
+        ret = present_recv( presenter->socket, &msg, &fd, FALSE );
+        if (ret == 0) continue;
+        if (ret < 0) break;
         ret = 0;
+
+        if (msg.type == PRESENT_CREATE)
+        {
+            AHardwareBuffer *buffers[PRESENT_MAX_IMAGES] = { NULL };
+            int i, ahb_ret = 0;
+
+            if (fd >= 0) close( fd );
+            if (msg.count < 1 || msg.count > PRESENT_MAX_IMAGES || msg.swapchain <= 0) break;
+
+            /* Receive AHB handles outside presenter->lock so blocking socket I/O
+             * never stalls the UI main thread or SurfaceFlinger OnComplete callbacks. */
+            for (i = 0; i < msg.count; i++)
+            {
+                if ((ahb_ret = pAHardwareBuffer_recvHandleFromUnixSocket( presenter->socket, &buffers[i] )))
+                {
+                    LOG( ERROR, "%p: image %d of %d not received: %d", presenter->hwnd, i, msg.count, ahb_ret );
+                    while (i-- > 0) pAHardwareBuffer_release( buffers[i] );
+                    break;
+                }
+            }
+            if (ahb_ret) break;
+
+            pthread_mutex_lock( &presenter->lock );
+            ret = handle_create( presenter, &msg, buffers );
+            pthread_mutex_unlock( &presenter->lock );
+            if (ret) break;
+            continue;
+        }
 
         pthread_mutex_lock( &presenter->lock );
         switch (msg.type)
         {
-        case PRESENT_CREATE:
-            if (fd >= 0) close( fd );
-            ret = handle_create( presenter, &msg );
-            break;
         case PRESENT_FRAME:
             handle_frame( presenter, &msg, fd );
             break;

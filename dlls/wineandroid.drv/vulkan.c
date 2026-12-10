@@ -119,7 +119,8 @@ static PFN_vkGetPhysicalDeviceFeatures2KHR host_vkGetPhysicalDeviceFeatures2KHR;
     USE_FUNC(vkGetSemaphoreFdKHR) \
     USE_FUNC(vkImportFenceFdKHR) \
     USE_FUNC(vkImportSemaphoreFdKHR) \
-    USE_FUNC(vkQueueSubmit)
+    USE_FUNC(vkQueueSubmit) \
+    USE_FUNC(vkQueueWaitIdle)
 
 struct device
 {
@@ -404,6 +405,8 @@ static PFN_vkEnumeratePhysicalDevices         icd_vkEnumeratePhysicalDevices;
 static PFN_vkEnumeratePhysicalDeviceGroups    icd_vkEnumeratePhysicalDeviceGroups;
 static PFN_vkEnumeratePhysicalDeviceGroupsKHR icd_vkEnumeratePhysicalDeviceGroupsKHR;
 static PFN_vkAllocateCommandBuffers           icd_vkAllocateCommandBuffers;
+static PFN_vkGetDeviceQueue                   icd_vkGetDeviceQueue;
+static PFN_vkGetDeviceQueue2                  icd_vkGetDeviceQueue2;
 
 /* Skip our own prepended loader link struct before calling the underlying ICD directly. */
 static const void *strip_our_loader_pnext( const void *pnext, VkStructureType stype )
@@ -526,21 +529,51 @@ static VkResult VKAPI_CALL icd_dispatch_vkAllocateCommandBuffers( VkDevice devic
     return res;
 }
 
+static void VKAPI_CALL icd_dispatch_vkGetDeviceQueue( VkDevice device, uint32_t queue_family_index,
+                                                      uint32_t queue_index, VkQueue *queue )
+{
+    if (!icd_vkGetDeviceQueue) return;
+    icd_vkGetDeviceQueue( device, queue_family_index, queue_index, queue );
+    if (queue && *queue) *(void **)*queue = *(void **)device;
+}
+
+static void VKAPI_CALL icd_dispatch_vkGetDeviceQueue2( VkDevice device, const VkDeviceQueueInfo2 *queue_info,
+                                                       VkQueue *queue )
+{
+    if (!icd_vkGetDeviceQueue2) return;
+    icd_vkGetDeviceQueue2( device, queue_info, queue );
+    if (queue && *queue) *(void **)*queue = *(void **)device;
+}
+
 static PFN_vkVoidFunction VKAPI_CALL icd_dispatch_vkGetDeviceProcAddr( VkDevice device, const char *name )
 {
-    PFN_vkVoidFunction fn = icd_vkGetDeviceProcAddr( device, name );
+    PFN_vkVoidFunction fn;
+    if (!name) return NULL;
+    fn = icd_vkGetDeviceProcAddr( device, name );
     if (!fn) return NULL;
     if (!strcmp( name, "vkAllocateCommandBuffers" ))
     {
         icd_vkAllocateCommandBuffers = (void *)fn;
         return (PFN_vkVoidFunction)icd_dispatch_vkAllocateCommandBuffers;
     }
+    if (!strcmp( name, "vkGetDeviceQueue" ))
+    {
+        icd_vkGetDeviceQueue = (void *)fn;
+        return (PFN_vkVoidFunction)icd_dispatch_vkGetDeviceQueue;
+    }
+    if (!strcmp( name, "vkGetDeviceQueue2" ))
+    {
+        icd_vkGetDeviceQueue2 = (void *)fn;
+        return (PFN_vkVoidFunction)icd_dispatch_vkGetDeviceQueue2;
+    }
     return fn;
 }
 
 static PFN_vkVoidFunction VKAPI_CALL icd_dispatch_vkGetInstanceProcAddr( VkInstance instance, const char *name )
 {
-    PFN_vkVoidFunction fn = icd_vkGetInstanceProcAddr( instance, name );
+    PFN_vkVoidFunction fn;
+    if (!name) return NULL;
+    fn = icd_vkGetInstanceProcAddr( instance, name );
     if (!fn) return NULL;
     if (!strcmp( name, "vkCreateInstance" )) return (PFN_vkVoidFunction)icd_dispatch_vkCreateInstance;
     if (!strcmp( name, "vkCreateDevice" )) return (PFN_vkVoidFunction)icd_dispatch_vkCreateDevice;
@@ -563,6 +596,16 @@ static PFN_vkVoidFunction VKAPI_CALL icd_dispatch_vkGetInstanceProcAddr( VkInsta
     {
         icd_vkAllocateCommandBuffers = (void *)fn;
         return (PFN_vkVoidFunction)icd_dispatch_vkAllocateCommandBuffers;
+    }
+    if (!strcmp( name, "vkGetDeviceQueue" ))
+    {
+        icd_vkGetDeviceQueue = (void *)fn;
+        return (PFN_vkVoidFunction)icd_dispatch_vkGetDeviceQueue;
+    }
+    if (!strcmp( name, "vkGetDeviceQueue2" ))
+    {
+        icd_vkGetDeviceQueue2 = (void *)fn;
+        return (PFN_vkVoidFunction)icd_dispatch_vkGetDeviceQueue2;
     }
     return fn;
 }
@@ -1203,7 +1246,7 @@ static void android_vkDestroyDevice( VkDevice handle, const VkAllocationCallback
         pthread_mutex_destroy( &device->present_lock );
         free( device );
     }
-    destroy( handle, allocator );
+    if (destroy) destroy( handle, allocator );
 }
 
 
@@ -2269,7 +2312,32 @@ static VkResult android_vkQueuePresentKHR( VkQueue queue, const VkPresentInfoKHR
 
     pthread_mutex_lock( &device->present_lock );
     if (!(res = device->p_vkQueueSubmit( queue, 1, &submit, VK_NULL_HANDLE )))
+    {
         res = device->p_vkGetSemaphoreFdKHR( device->handle, &get_fd, &fence );
+        if (res)
+        {
+            /* Export failed after submit signaled present_done; wait and recreate so the next
+             * present never submits a signal on an already-signaled binary semaphore. */
+            VkExportSemaphoreCreateInfo export_info =
+            {
+                .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+                .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+            };
+            VkSemaphoreCreateInfo sem_info =
+            {
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                .pNext = &export_info,
+            };
+            VkSemaphore fresh = VK_NULL_HANDLE;
+
+            device->p_vkQueueWaitIdle( queue );
+            if (!device->p_vkCreateSemaphore( device->handle, &sem_info, NULL, &fresh ))
+            {
+                device->p_vkDestroySemaphore( device->handle, device->present_done, NULL );
+                device->present_done = fresh;
+            }
+        }
+    }
     pthread_mutex_unlock( &device->present_lock );
     if (stages != stack_stages) free( stages );
 
@@ -2471,9 +2539,11 @@ static BOOL is_hidden_entry_point( const char *name )
 
 static PFN_vkVoidFunction android_vkGetInstanceProcAddr( VkInstance instance, const char *name )
 {
-    PFN_vkVoidFunction host = host_vkGetInstanceProcAddr( instance, name );
+    PFN_vkVoidFunction host;
     unsigned int i;
 
+    if (!name) return NULL;
+    host = host_vkGetInstanceProcAddr( instance, name );
     if (is_hidden_entry_point( name )) return NULL;
     for (i = 0; i < ARRAY_SIZE(entry_points); i++)
     {
@@ -2493,6 +2563,7 @@ static PFN_vkVoidFunction android_vkGetDeviceProcAddr( VkDevice device, const ch
 {
     unsigned int i;
 
+    if (!name) return NULL;
     if (is_hidden_entry_point( name )) return NULL;
     if (!strcmp( name, "vkWaitForPresentKHR" ))
     {

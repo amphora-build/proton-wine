@@ -86,6 +86,10 @@ static jobject java_object;
 static HWND desktop_window;
 
 int event_sink = -1;
+/* Serializes host-side native_win_data access with ioctl dispatch.
+ * Must stay held across ioctl_funcs[code] so destroyWindow_ioctl cannot race
+ * against concurrent register_native_window calls; host JNI callbacks in
+ * WineDriver.kt must remain asynchronous (main.post{}) to avoid lock inversion. */
 static pthread_mutex_t dispatch_ioctl_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #define ANDROIDCONTROLTYPE  ((ULONG)'A')
@@ -651,6 +655,12 @@ static int dequeueBuffer_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD ou
 
     LOG( TRACE, "%08x got buffer %p fence %d\n", res->hdr.hwnd, buffer, fence );
     ahb = pANativeWindowBuffer_getHardwareBuffer( buffer );
+    if (!ahb)
+    {
+        wait_fence_and_close( fence );
+        parent->cancelBuffer( parent, buffer, -1 );
+        return STATUS_UNSUCCESSFUL;
+    }
 
     res->buffer_id = register_buffer( win_data, ahb, &is_new );
     res->generation = win_data->generation;
@@ -659,15 +669,12 @@ static int dequeueBuffer_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD ou
     {
         int sv[2] = { -1, -1 };
 
-        if (!ahb)
-        {
-            wait_fence_and_close( fence );
-            return STATUS_UNSUCCESSFUL;
-        }
-
         if (socketpair( AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv ) < 0)
         {
+            pAHardwareBuffer_release( win_data->buffers[res->buffer_id] );
+            win_data->buffers[res->buffer_id] = NULL;
             wait_fence_and_close( fence );
+            parent->cancelBuffer( parent, buffer, -1 );
             return STATUS_UNSUCCESSFUL;
         }
 
@@ -676,7 +683,10 @@ static int dequeueBuffer_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD ou
         if (ret)
         {
             close( sv[1] );
+            pAHardwareBuffer_release( win_data->buffers[res->buffer_id] );
+            win_data->buffers[res->buffer_id] = NULL;
             wait_fence_and_close( fence );
+            parent->cancelBuffer( parent, buffer, -1 );
             return ret;
         }
 
@@ -886,12 +896,18 @@ static int setCursor_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_si
     if (size)
     {
         jintArray array = (*env)->NewIntArray( env, size );
+        if (!array)
+        {
+            (*env)->ExceptionClear( env );
+            return -ENOMEM;
+        }
         (*env)->SetIntArrayRegion( env, array, 0, size, (jint *)res->bits );
         (*env)->CallVoidMethod( env, object, method, 0, res->width, res->height,
                                     res->hotspotx, res->hotspoty, array );
         (*env)->DeleteLocalRef( env, array );
     }
     else (*env)->CallVoidMethod( env, object, method, res->id, 0, 0, 0, 0, NULL );
+    if ((*env)->ExceptionCheck( env )) (*env)->ExceptionClear( env );
 
     return 0;
 }
@@ -928,6 +944,7 @@ static void notify_pointer_capture( JNIEnv *env, BOOL capture )
 
     if (!(object = load_java_method( env, &method, "setPointerCapture", "(Z)V" ))) return;
     (*env)->CallVoidMethod( env, object, method, capture ? JNI_TRUE : JNI_FALSE );
+    if ((*env)->ExceptionCheck( env )) (*env)->ExceptionClear( env );
 }
 
 static int setPointerCapture_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_size, ULONG_PTR *ret_size, int *reply_fd )
@@ -947,6 +964,7 @@ void device_call_gamepad_rumble( JNIEnv *env, int id, int low, int high, int dur
 
     if (!(object = load_java_method( env, &method, "gamepadRumble", "(IIII)V" ))) return;
     (*env)->CallVoidMethod( env, object, method, id, low, high, duration_ms );
+    if ((*env)->ExceptionCheck( env )) (*env)->ExceptionClear( env );
 }
 
 void device_call_frame_presented( JNIEnv *env )
@@ -956,6 +974,7 @@ void device_call_frame_presented( JNIEnv *env )
 
     if (!(object = load_java_method( env, &method, "framePresented", "()V" ))) return;
     (*env)->CallVoidMethod( env, object, method );
+    if ((*env)->ExceptionCheck( env )) (*env)->ExceptionClear( env );
 }
 
 typedef int (*ioctl_func)( JNIEnv* env, void *in, DWORD in_size, DWORD out_size, ULONG_PTR *ret_size, int *reply_fd );
@@ -1057,6 +1076,7 @@ static int handle_ioctl_message( JNIEnv *env, int fd )
         {
             pthread_mutex_lock( &dispatch_ioctl_lock );
             status = ioctl_funcs[code]( env, buffer, ret, buf_size, &reply_size, &reply_fd );
+            if ((*env)->ExceptionCheck( env )) (*env)->ExceptionClear( env );
             if (IOCTL_CREATE_DESKTOP_VIEW == code) /* special case: desktop client */
                 desktop_client_fd = fd;
             else if (IOCTL_SET_POINTER_CAPTURE == code && status == 0)
@@ -1089,7 +1109,8 @@ static int handle_ioctl_message( JNIEnv *env, int fd )
         reply.msg_controllen = cmsg->cmsg_len;
     }
 
-    ret = sendmsg( fd, &reply, MSG_NOSIGNAL );
+    do ret = sendmsg( fd, &reply, MSG_NOSIGNAL );
+    while (ret < 0 && errno == EINTR);
     if (reply_fd != -1) close( reply_fd );
     free( heap_buf );
     return ret < 0 ? 1 : 0;
@@ -1231,10 +1252,23 @@ static int android_ioctl( enum android_ioctl code, void *in, DWORD in_size, void
         }
     }
 
-    ret = writev( device_fd, (struct iovec[]){ { &code, sizeof(code) }, { in, in_size } }, 2 );
-    if (ret <= 0 || ret != sizeof(code) + in_size) goto disconnected;
+    {
+        struct iovec out_iov[2] = { { &code, sizeof(code) }, { in, in_size } };
+        struct msghdr out_msg = { NULL, 0, out_iov, 2, NULL, 0, 0 };
 
-    ret = recvmsg( device_fd, &msg, MSG_CMSG_CLOEXEC );
+        do ret = sendmsg( device_fd, &out_msg, MSG_NOSIGNAL );
+        while (ret < 0 && errno == EINTR);
+        if (ret < 0 && errno == EMSGSIZE)
+        {
+            WARN( "ioctl %x payload too large (%u bytes)\n", code, (unsigned int)in_size );
+            err = -EMSGSIZE;
+            goto done;
+        }
+        if (ret <= 0 || ret != sizeof(code) + in_size) goto disconnected;
+    }
+
+    do ret = recvmsg( device_fd, &msg, MSG_CMSG_CLOEXEC );
+    while (ret < 0 && errno == EINTR);
     if (ret <= 0 || ret < sizeof(status)) goto disconnected;
 
     if (out && out_size) *out_size = ret - sizeof(status);
@@ -1295,10 +1329,11 @@ static int dequeueBuffer( struct ANativeWindow *window, struct ANativeWindowBuff
     res.generation = 0;
 
     ret = android_ioctl( IOCTL_DEQUEUE_BUFFER, &res, size, &res, &size, &buffer_fd );
-    if (ret) return ret;
-    if (size < sizeof(res)) return -EINVAL;
-
-    if (res.buffer_id < 0 || res.buffer_id >= NB_CACHED_BUFFERS) return -EINVAL;
+    if (ret || size < sizeof(res) || res.buffer_id < 0 || res.buffer_id >= NB_CACHED_BUFFERS)
+    {
+        if (buffer_fd != -1) close( buffer_fd );
+        return ret ? ret : -EINVAL;
+    }
 
     if (buffer_fd != -1)
     {
@@ -1659,8 +1694,13 @@ int ioctl_set_cursor( int id, int width, int height,
                       int hotspotx, int hotspoty, const unsigned int *bits )
 {
     struct ioctl_android_set_cursor *req;
-    unsigned int size = offsetof( struct ioctl_android_set_cursor, bits[width * height] );
+    unsigned int size;
     int ret;
+
+    /* Keep cursor bitmaps well within Linux AF_UNIX SOCK_SEQPACKET datagram limits. */
+    if (width < 0 || height < 0 || width > 128 || height > 128) return -EINVAL;
+    if (width && height && !bits) return -EINVAL;
+    size = offsetof( struct ioctl_android_set_cursor, bits[width * height] );
 
     if (!(req = malloc( size ))) return -ENOMEM;
     req->hdr.hwnd   = 0;  /* unused */
@@ -1670,7 +1710,7 @@ int ioctl_set_cursor( int id, int width, int height,
     req->height   = height;
     req->hotspotx = hotspotx;
     req->hotspoty = hotspoty;
-    memcpy( req->bits, bits, width * height * sizeof(req->bits[0]) );
+    if (width && height) memcpy( req->bits, bits, width * height * sizeof(req->bits[0]) );
     ret = android_ioctl( IOCTL_SET_CURSOR, req, size, NULL, NULL, NULL );
     free( req );
     return ret;
