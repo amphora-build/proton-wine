@@ -1158,7 +1158,7 @@ static int use_lsteamclient(void)
 
     use = !get_env( L"PROTON_DISABLE_LSTEAMCLIENT", env, sizeof(env) ) || *env == '0';
     if (!use)
-        ERR("lsteamclient disabled.\n");
+        TRACE("lsteamclient disabled.\n");
     return use;
 }
 
