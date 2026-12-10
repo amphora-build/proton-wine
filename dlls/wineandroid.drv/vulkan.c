@@ -50,10 +50,12 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -101,6 +103,8 @@ static PFN_vkCreateInstance host_vkCreateInstance;
 static PFN_vkEnumerateDeviceExtensionProperties host_vkEnumerateDeviceExtensionProperties;
 static PFN_vkCreateDevice host_vkCreateDevice;
 static PFN_vkGetPhysicalDeviceProperties host_vkGetPhysicalDeviceProperties;
+static PFN_vkGetPhysicalDeviceFeatures2 host_vkGetPhysicalDeviceFeatures2;
+static PFN_vkGetPhysicalDeviceFeatures2KHR host_vkGetPhysicalDeviceFeatures2KHR;
 
 #define HOST_DEVICE_FUNCS \
     USE_FUNC(vkAllocateMemory) \
@@ -122,6 +126,8 @@ struct device
     struct list     entry;
     VkDevice        handle;
     uint32_t        vendor_id;
+    BOOL            has_present_wait;
+    BOOL            has_present_wait2;
     pthread_mutex_t present_lock;
     VkSemaphore     present_done;   /* signaled by the submit a present makes, exported as a sync file */
 #define USE_FUNC(name) PFN_##name p_##name;
@@ -149,6 +155,12 @@ struct image
     BOOL             display_fence;
 };
 
+struct pending_present
+{
+    uint64_t id;
+    int      fence;  /* display present fence (or render fence in immediate mode) */
+};
+
 struct swapchain;
 
 /* The host handle of a surface. Lives as long as win32u's client surface and the swapchains made for it. */
@@ -157,6 +169,9 @@ struct surface
     struct client_surface client;
     ANativeWindow        *window;      /* keeps the client view in the host alive */
     pthread_mutex_t       lock;
+    pthread_cond_t        cond;        /* CLOCK_MONOTONIC: wakes followers when host messages or state change */
+    BOOL                  polling;     /* leader-follower flag: one thread at a time polls socket */
+    int                   wake_fd;     /* eventfd to wake the polling leader on retire/destroy */
     int                   socket;      /* to the presenter in the host, -1 once lost */
     int                   next_id;
     struct list           swapchains;
@@ -164,15 +179,19 @@ struct surface
 
 struct swapchain
 {
-    struct list     entry;             /* in the surface's list, under its lock */
-    struct device  *device;
-    struct surface *surface;
-    int             id;
-    BOOL            retired;           /* replaced by a newer swapchain */
-    VkExtent2D      extent;
-    struct timespec next_present;      /* under a frame rate limit: no present before this */
-    uint32_t        count;
-    struct image    images[PRESENT_MAX_IMAGES];
+    struct list            entry;             /* in the surface's list, under its lock */
+    struct device         *device;
+    struct surface        *surface;
+    int                    id;
+    BOOL                   retired;           /* replaced by a newer swapchain */
+    int                    retire_fd;         /* one-shot eventfd signaled on retire or surface loss */
+    VkExtent2D             extent;
+    struct timespec        next_present;      /* under a frame rate limit: no present before this */
+    uint64_t               completed_present_id;
+    uint32_t               pending_present_count;
+    struct pending_present pending_presents[PRESENT_MAX_IMAGES];
+    uint32_t               count;
+    struct image           images[PRESENT_MAX_IMAGES];
 };
 
 static struct surface *surface_from_handle( VkSurfaceKHR handle )
@@ -307,23 +326,338 @@ static void load_hal_driver( const char *path, PFN_vkGetInstanceProcAddr *instan
         !module->id || strcmp( module->id, "vulkan" ) || !module->methods || !module->methods->open)
     {
         ERR( "%s is not a Vulkan HAL module\n", debugstr_a(path) );
+        dlclose( handle );
         return;
     }
     if ((ret = module->methods->open( module, "vk0", &device )) || !device || device->tag != HARDWARE_DEVICE_TAG)
     {
         ERR( "failed to open the Vulkan device of %s, error %d\n", debugstr_a(path), ret );
+        dlclose( handle );
         return;
     }
     if (!(*instance_proc_addr = ((struct hwvulkan_device *)device)->GetInstanceProcAddr))
     {
         ERR( "%s has no vkGetInstanceProcAddr\n", debugstr_a(path) );
         *instance_proc_addr = no_driver_get_instance_proc_addr;
+        if (device->close) device->close( device );
+        dlclose( handle );
         return;
     }
     hal_module = module;
     /* in the system log as well: which driver drew is the first question about any picture */
     p__android_log_print( ANDROID_LOG_INFO, "wine", "vulkan: using %s from %s", module->name ? module->name : "?", path );
     TRACE( "using %s (%s) from %s\n", debugstr_a(module->name), debugstr_a(module->author), debugstr_a(path) );
+}
+
+/* Optional Vulkan layer chaining (e.g. Fossilize pipeline recorder) between wineandroid.drv and the
+ * underlying HAL driver, without introducing a Khronos Vulkan loader. Active only when both
+ * WINE_ANDROID_VULKAN_LAYER and FOSSILIZE_DUMP_PATH are set. */
+
+#define ANDROID_VK_STYPE_LOADER_INSTANCE_CREATE_INFO 47
+#define ANDROID_VK_STYPE_LOADER_DEVICE_CREATE_INFO   48
+#define ANDROID_VK_LAYER_LINK_INFO                   0
+
+struct android_vk_layer_instance_link
+{
+    struct android_vk_layer_instance_link *pNext;
+    PFN_vkGetInstanceProcAddr              pfnNextGetInstanceProcAddr;
+    void                                  *pfnNextGetPhysicalDeviceProcAddr;
+};
+
+struct android_vk_layer_instance_create_info
+{
+    VkStructureType sType;
+    const void     *pNext;
+    uint32_t        function;
+    union
+    {
+        struct android_vk_layer_instance_link *pLayerInfo;
+        void                                  *pad[2];
+    } u;
+};
+
+struct android_vk_layer_device_link
+{
+    struct android_vk_layer_device_link *pNext;
+    PFN_vkGetInstanceProcAddr            pfnNextGetInstanceProcAddr;
+    PFN_vkGetDeviceProcAddr              pfnNextGetDeviceProcAddr;
+};
+
+struct android_vk_layer_device_create_info
+{
+    VkStructureType sType;
+    const void     *pNext;
+    uint32_t        function;
+    union
+    {
+        struct android_vk_layer_device_link *pLayerInfo;
+        void                                *pad[2];
+    } u;
+};
+
+static PFN_vkGetInstanceProcAddr icd_vkGetInstanceProcAddr;
+static PFN_vkGetDeviceProcAddr   icd_vkGetDeviceProcAddr;
+static PFN_vkGetInstanceProcAddr layer_vkGetInstanceProcAddr;
+static PFN_vkGetDeviceProcAddr   layer_vkGetDeviceProcAddr;
+
+static PFN_vkEnumeratePhysicalDevices         icd_vkEnumeratePhysicalDevices;
+static PFN_vkEnumeratePhysicalDeviceGroups    icd_vkEnumeratePhysicalDeviceGroups;
+static PFN_vkEnumeratePhysicalDeviceGroupsKHR icd_vkEnumeratePhysicalDeviceGroupsKHR;
+static PFN_vkAllocateCommandBuffers           icd_vkAllocateCommandBuffers;
+
+/* Skip our own prepended loader link struct before calling the underlying ICD directly. */
+static const void *strip_our_loader_pnext( const void *pnext, VkStructureType stype )
+{
+    const VkBaseInStructure *cur = pnext;
+    if (cur && cur->sType == stype) return cur->pNext;
+    return pnext;
+}
+
+static VkResult VKAPI_CALL icd_dispatch_vkCreateInstance( const VkInstanceCreateInfo *create_info,
+                                                          const VkAllocationCallbacks *allocator,
+                                                          VkInstance *instance )
+{
+    PFN_vkCreateInstance fn = (void *)icd_vkGetInstanceProcAddr( NULL, "vkCreateInstance" );
+    VkInstanceCreateInfo info = *create_info;
+    VkResult res;
+
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    info.pNext = strip_our_loader_pnext( info.pNext, ANDROID_VK_STYPE_LOADER_INSTANCE_CREATE_INFO );
+    res = fn( &info, allocator, instance );
+    if (!res && *instance)
+    {
+        /* Assign a unique dispatch key per instance so the layer's dispatch map never collides
+         * on Turnip's bare ICD_LOADER_MAGIC when multiple VkInstances exist. */
+        *(void **)*instance = *instance;
+        if (hal_module && !hal_vkGetDeviceProcAddr)
+            hal_vkGetDeviceProcAddr = (void *)icd_vkGetInstanceProcAddr( *instance, "vkGetDeviceProcAddr" );
+    }
+    return res;
+}
+
+static VkResult VKAPI_CALL icd_dispatch_vkEnumeratePhysicalDevices( VkInstance instance, uint32_t *count,
+                                                                    VkPhysicalDevice *gpus )
+{
+    VkResult res;
+    uint32_t i;
+
+    if (!icd_vkEnumeratePhysicalDevices) return VK_ERROR_INITIALIZATION_FAILED;
+    res = icd_vkEnumeratePhysicalDevices( instance, count, gpus );
+    if ((res == VK_SUCCESS || res == VK_INCOMPLETE) && gpus && count)
+    {
+        void *key = *(void **)instance;
+        for (i = 0; i < *count; i++) *(void **)gpus[i] = key;
+    }
+    return res;
+}
+
+static VkResult VKAPI_CALL icd_dispatch_vkEnumeratePhysicalDeviceGroups( VkInstance instance, uint32_t *count,
+                                                                         VkPhysicalDeviceGroupProperties *groups )
+{
+    VkResult res;
+    uint32_t g, i;
+
+    if (!icd_vkEnumeratePhysicalDeviceGroups) return VK_ERROR_INITIALIZATION_FAILED;
+    res = icd_vkEnumeratePhysicalDeviceGroups( instance, count, groups );
+    if ((res == VK_SUCCESS || res == VK_INCOMPLETE) && groups && count)
+    {
+        void *key = *(void **)instance;
+        for (g = 0; g < *count; g++)
+            for (i = 0; i < groups[g].physicalDeviceCount; i++)
+                *(void **)groups[g].physicalDevices[i] = key;
+    }
+    return res;
+}
+
+static VkResult VKAPI_CALL icd_dispatch_vkEnumeratePhysicalDeviceGroupsKHR( VkInstance instance, uint32_t *count,
+                                                                            VkPhysicalDeviceGroupProperties *groups )
+{
+    VkResult res;
+    uint32_t g, i;
+
+    if (!icd_vkEnumeratePhysicalDeviceGroupsKHR) return VK_ERROR_INITIALIZATION_FAILED;
+    res = icd_vkEnumeratePhysicalDeviceGroupsKHR( instance, count, groups );
+    if ((res == VK_SUCCESS || res == VK_INCOMPLETE) && groups && count)
+    {
+        void *key = *(void **)instance;
+        for (g = 0; g < *count; g++)
+            for (i = 0; i < groups[g].physicalDeviceCount; i++)
+                *(void **)groups[g].physicalDevices[i] = key;
+    }
+    return res;
+}
+
+static VkResult VKAPI_CALL icd_dispatch_vkCreateDevice( VkPhysicalDevice physical_device,
+                                                        const VkDeviceCreateInfo *create_info,
+                                                        const VkAllocationCallbacks *allocator,
+                                                        VkDevice *device )
+{
+    PFN_vkCreateDevice fn = (void *)icd_vkGetInstanceProcAddr( NULL, "vkCreateDevice" );
+    VkDeviceCreateInfo info = *create_info;
+    VkResult res;
+
+    if (!fn)
+    {
+        /* Turnip resolves vkCreateDevice via the parent VkInstance. */
+        VkInstance inst = (VkInstance)*(void **)physical_device;
+        fn = (void *)icd_vkGetInstanceProcAddr( inst, "vkCreateDevice" );
+    }
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    info.pNext = strip_our_loader_pnext( info.pNext, ANDROID_VK_STYPE_LOADER_DEVICE_CREATE_INFO );
+    res = fn( physical_device, &info, allocator, device );
+    if (!res && *device) *(void **)*device = *device;
+    return res;
+}
+
+static VkResult VKAPI_CALL icd_dispatch_vkAllocateCommandBuffers( VkDevice device,
+                                                                  const VkCommandBufferAllocateInfo *alloc_info,
+                                                                  VkCommandBuffer *cmds )
+{
+    VkResult res;
+    uint32_t i;
+
+    if (!icd_vkAllocateCommandBuffers) return VK_ERROR_INITIALIZATION_FAILED;
+    res = icd_vkAllocateCommandBuffers( device, alloc_info, cmds );
+    if (res == VK_SUCCESS && cmds && alloc_info)
+    {
+        void *key = *(void **)device;
+        for (i = 0; i < alloc_info->commandBufferCount; i++) *(void **)cmds[i] = key;
+    }
+    return res;
+}
+
+static PFN_vkVoidFunction VKAPI_CALL icd_dispatch_vkGetDeviceProcAddr( VkDevice device, const char *name )
+{
+    PFN_vkVoidFunction fn = icd_vkGetDeviceProcAddr( device, name );
+    if (!fn) return NULL;
+    if (!strcmp( name, "vkAllocateCommandBuffers" ))
+    {
+        icd_vkAllocateCommandBuffers = (void *)fn;
+        return (PFN_vkVoidFunction)icd_dispatch_vkAllocateCommandBuffers;
+    }
+    return fn;
+}
+
+static PFN_vkVoidFunction VKAPI_CALL icd_dispatch_vkGetInstanceProcAddr( VkInstance instance, const char *name )
+{
+    PFN_vkVoidFunction fn = icd_vkGetInstanceProcAddr( instance, name );
+    if (!fn) return NULL;
+    if (!strcmp( name, "vkCreateInstance" )) return (PFN_vkVoidFunction)icd_dispatch_vkCreateInstance;
+    if (!strcmp( name, "vkCreateDevice" )) return (PFN_vkVoidFunction)icd_dispatch_vkCreateDevice;
+    if (!strcmp( name, "vkEnumeratePhysicalDevices" ))
+    {
+        icd_vkEnumeratePhysicalDevices = (void *)fn;
+        return (PFN_vkVoidFunction)icd_dispatch_vkEnumeratePhysicalDevices;
+    }
+    if (!strcmp( name, "vkEnumeratePhysicalDeviceGroups" ))
+    {
+        icd_vkEnumeratePhysicalDeviceGroups = (void *)fn;
+        return (PFN_vkVoidFunction)icd_dispatch_vkEnumeratePhysicalDeviceGroups;
+    }
+    if (!strcmp( name, "vkEnumeratePhysicalDeviceGroupsKHR" ))
+    {
+        icd_vkEnumeratePhysicalDeviceGroupsKHR = (void *)fn;
+        return (PFN_vkVoidFunction)icd_dispatch_vkEnumeratePhysicalDeviceGroupsKHR;
+    }
+    if (!strcmp( name, "vkAllocateCommandBuffers" ))
+    {
+        icd_vkAllocateCommandBuffers = (void *)fn;
+        return (PFN_vkVoidFunction)icd_dispatch_vkAllocateCommandBuffers;
+    }
+    return fn;
+}
+
+static VkResult VKAPI_CALL layer_wrap_vkCreateInstance( const VkInstanceCreateInfo *create_info,
+                                                        const VkAllocationCallbacks *allocator,
+                                                        VkInstance *instance )
+{
+    PFN_vkCreateInstance fn = (void *)layer_vkGetInstanceProcAddr( NULL, "vkCreateInstance" );
+    struct android_vk_layer_instance_link link = { NULL, icd_dispatch_vkGetInstanceProcAddr, NULL };
+    struct android_vk_layer_instance_create_info chain =
+    {
+        .sType = ANDROID_VK_STYPE_LOADER_INSTANCE_CREATE_INFO,
+        .pNext = create_info->pNext,
+        .function = ANDROID_VK_LAYER_LINK_INFO,
+        .u.pLayerInfo = &link,
+    };
+    VkInstanceCreateInfo info = *create_info;
+
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    info.pNext = &chain;
+    return fn( &info, allocator, instance );
+}
+
+static VkResult VKAPI_CALL layer_wrap_vkCreateDevice( VkPhysicalDevice physical_device,
+                                                      const VkDeviceCreateInfo *create_info,
+                                                      const VkAllocationCallbacks *allocator,
+                                                      VkDevice *device )
+{
+    VkInstance inst = (VkInstance)*(void **)physical_device;
+    PFN_vkCreateDevice fn = (void *)layer_vkGetInstanceProcAddr( inst, "vkCreateDevice" );
+    struct android_vk_layer_device_link link =
+    {
+        NULL,
+        icd_dispatch_vkGetInstanceProcAddr,
+        icd_dispatch_vkGetDeviceProcAddr,
+    };
+    struct android_vk_layer_device_create_info chain =
+    {
+        .sType = ANDROID_VK_STYPE_LOADER_DEVICE_CREATE_INFO,
+        .pNext = create_info->pNext,
+        .function = ANDROID_VK_LAYER_LINK_INFO,
+        .u.pLayerInfo = &link,
+    };
+    VkDeviceCreateInfo info = *create_info;
+
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    info.pNext = &chain;
+    return fn( physical_device, &info, allocator, device );
+}
+
+static PFN_vkVoidFunction VKAPI_CALL layer_wrap_vkGetInstanceProcAddr( VkInstance instance, const char *name )
+{
+    if (!name) return NULL;
+    if (!strcmp( name, "vkCreateInstance" )) return (PFN_vkVoidFunction)layer_wrap_vkCreateInstance;
+    if (!strcmp( name, "vkCreateDevice" )) return (PFN_vkVoidFunction)layer_wrap_vkCreateDevice;
+    if (!instance) return icd_vkGetInstanceProcAddr( NULL, name );
+    return layer_vkGetInstanceProcAddr( instance, name );
+}
+
+static PFN_vkVoidFunction VKAPI_CALL layer_wrap_vkGetDeviceProcAddr( VkDevice device, const char *name )
+{
+    return layer_vkGetDeviceProcAddr( device, name );
+}
+
+static void maybe_load_vulkan_layer( PFN_vkGetInstanceProcAddr *instance_proc_addr,
+                                     PFN_vkGetDeviceProcAddr *device_proc_addr )
+{
+    const char *layer_path = getenv( "WINE_ANDROID_VULKAN_LAYER" );
+    const char *dump_path = getenv( "FOSSILIZE_DUMP_PATH" );
+    PFN_vkGetInstanceProcAddr gipa;
+    PFN_vkGetDeviceProcAddr gdpa;
+    void *handle;
+
+    if (!layer_path || !*layer_path || !dump_path || !*dump_path) return;
+    if (!(handle = dlopen( layer_path, RTLD_NOW | RTLD_LOCAL )))
+    {
+        ERR( "failed to load Vulkan layer %s: %s\n", debugstr_a(layer_path), dlerror() );
+        return;
+    }
+    gipa = dlsym( handle, "vkGetInstanceProcAddr" );
+    gdpa = dlsym( handle, "vkGetDeviceProcAddr" );
+    if (!gipa || !gdpa)
+    {
+        ERR( "%s missing vkGetInstanceProcAddr / vkGetDeviceProcAddr\n", debugstr_a(layer_path) );
+        dlclose( handle );
+        return;
+    }
+    icd_vkGetInstanceProcAddr = *instance_proc_addr;
+    icd_vkGetDeviceProcAddr = *device_proc_addr;
+    layer_vkGetInstanceProcAddr = gipa;
+    layer_vkGetDeviceProcAddr = gdpa;
+    *instance_proc_addr = layer_wrap_vkGetInstanceProcAddr;
+    *device_proc_addr = layer_wrap_vkGetDeviceProcAddr;
+    p__android_log_print( ANDROID_LOG_INFO, "wine", "vulkan: chained layer %s (dump=%s)", layer_path, dump_path );
 }
 
 
@@ -343,6 +677,7 @@ enum frame_rate
     FRAME_RATE_LIMITED,
 };
 
+static pthread_once_t frame_rate_once = PTHREAD_ONCE_INIT;
 static enum frame_rate frame_rate;
 static unsigned int frame_rate_limit;   /* frames per second, for FRAME_RATE_LIMITED */
 
@@ -365,9 +700,7 @@ static void init_frame_rate(void)
 /* Whether a swapchain created with this present mode shows every frame. */
 static BOOL shows_every_frame( VkPresentModeKHR mode )
 {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-
-    pthread_once( &once, init_frame_rate );
+    pthread_once( &frame_rate_once, init_frame_rate );
     switch (frame_rate)
     {
     case FRAME_RATE_SCREEN:
@@ -378,6 +711,15 @@ static BOOL shows_every_frame( VkPresentModeKHR mode )
     default:
         return mode == VK_PRESENT_MODE_FIFO_KHR || mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
     }
+}
+
+/* Whether overtaken frames complete immediately on their GPU render fence instead of waiting for display VSync. */
+static BOOL is_immediate_present( VkPresentModeKHR mode )
+{
+    pthread_once( &frame_rate_once, init_frame_rate );
+    if (frame_rate == FRAME_RATE_UNLIMITED) return TRUE;
+    if (frame_rate != FRAME_RATE_APPLICATION) return FALSE;
+    return mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
 }
 
 /* Under a limit, waits until the swapchain may present again. A display mode of that rate would pace the
@@ -432,10 +774,6 @@ static const char *const hidden_device_extensions[] =
 {
     "VK_EXT_swapchain_maintenance1",
     "VK_KHR_swapchain_maintenance1",
-    "VK_KHR_present_id",
-    "VK_KHR_present_id2",
-    "VK_KHR_present_wait",
-    "VK_KHR_present_wait2",
     "VK_KHR_incremental_present",
     "VK_KHR_shared_presentable_image",
     "VK_KHR_display_swapchain",
@@ -454,7 +792,31 @@ static const char *const provided_device_extensions[] =
 {
     "VK_KHR_swapchain",
     "VK_KHR_swapchain_mutable_format",
+    "VK_KHR_present_id",
+    "VK_KHR_present_id2",
+    "VK_KHR_present_wait",
+    "VK_KHR_present_wait2",
 };
+
+static BOOL is_present_wait_extension( const char *name )
+{
+    static const char *const names[] =
+    {
+        "VK_KHR_present_id",
+        "VK_KHR_present_id2",
+        "VK_KHR_present_wait",
+        "VK_KHR_present_wait2",
+    };
+    return has_name( names, ARRAY_SIZE(names), name );
+}
+
+static BOOL is_present_wait_feature_stype( VkStructureType stype )
+{
+    return stype == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR ||
+           stype == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR ||
+           stype == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR ||
+           stype == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR;
+}
 
 /* What the swapchain needs of the host device. */
 static const char *const required_device_extensions[] =
@@ -554,6 +916,63 @@ static VkResult get_host_device_extensions( VkPhysicalDevice physical_device, Vk
     return res;
 }
 
+static BOOL device_supports_swapchain( VkPhysicalDevice physical_device )
+{
+    VkExtensionProperties *host;
+    uint32_t host_count, i;
+    BOOL supported;
+
+    if (get_host_device_extensions( physical_device, &host, &host_count )) return FALSE;
+    for (i = 0; i < ARRAY_SIZE(required_device_extensions); i++)
+        if (!has_extension( host, host_count, required_device_extensions[i] )) break;
+    supported = (i == ARRAY_SIZE(required_device_extensions));
+    free( host );
+    return supported;
+}
+
+static void fill_present_features( VkPhysicalDevice physical_device, VkPhysicalDeviceFeatures2 *features )
+{
+    VkBaseOutStructure *chained;
+    BOOL need_check = FALSE;
+
+    for (chained = features->pNext; chained; chained = chained->pNext)
+        if (is_present_wait_feature_stype( chained->sType )) { need_check = TRUE; break; }
+    if (!need_check || !device_supports_swapchain( physical_device )) return;
+
+    for (chained = features->pNext; chained; chained = chained->pNext)
+    {
+        switch (chained->sType)
+        {
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR:
+            ((VkPhysicalDevicePresentIdFeaturesKHR *)chained)->presentId = VK_TRUE;
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR:
+            ((VkPhysicalDevicePresentId2FeaturesKHR *)chained)->presentId2 = VK_TRUE;
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR:
+            ((VkPhysicalDevicePresentWaitFeaturesKHR *)chained)->presentWait = VK_TRUE;
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR:
+            ((VkPhysicalDevicePresentWait2FeaturesKHR *)chained)->presentWait2 = VK_TRUE;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+static void android_vkGetPhysicalDeviceFeatures2( VkPhysicalDevice physical_device, VkPhysicalDeviceFeatures2 *features )
+{
+    host_vkGetPhysicalDeviceFeatures2( physical_device, features );
+    fill_present_features( physical_device, features );
+}
+
+static void android_vkGetPhysicalDeviceFeatures2KHR( VkPhysicalDevice physical_device, VkPhysicalDeviceFeatures2 *features )
+{
+    host_vkGetPhysicalDeviceFeatures2KHR( physical_device, features );
+    fill_present_features( physical_device, features );
+}
+
 static VkResult android_vkEnumerateInstanceExtensionProperties( const char *layer, uint32_t *count, VkExtensionProperties *props )
 {
     VkExtensionProperties *host;
@@ -648,7 +1067,14 @@ static VkResult android_vkCreateDevice( VkPhysicalDevice physical_device, const 
     VkDeviceCreateInfo info = *create_info;
     VkExtensionProperties *host;
     uint32_t host_count, i, count = 0;
-    BOOL swapchain = FALSE;
+    BOOL swapchain = FALSE, has_present_wait = FALSE, has_present_wait2 = FALSE;
+    struct
+    {
+        VkBaseOutStructure **link;
+        VkBaseOutStructure  *node;
+    } stripped[8];
+    unsigned int stripped_count = 0;
+    VkBaseOutStructure **prev;
     struct device *device;
     const char **names;
     VkResult res;
@@ -665,6 +1091,15 @@ static VkResult android_vkCreateDevice( VkPhysicalDevice physical_device, const 
     {
         const char *name = info.ppEnabledExtensionNames[i];
 
+        if (!strcmp( name, "VK_KHR_present_wait" )) has_present_wait = TRUE;
+        else if (!strcmp( name, "VK_KHR_present_wait2" )) has_present_wait2 = TRUE;
+
+        if (is_present_wait_extension( name ))
+        {
+            swapchain = TRUE;
+            /* handled entirely by our swapchain; never enable on the host ICD */
+            continue;
+        }
         if (has_name( provided_device_extensions, ARRAY_SIZE(provided_device_extensions), name ))
         {
             swapchain = TRUE;
@@ -689,13 +1124,32 @@ static VkResult android_vkCreateDevice( VkPhysicalDevice physical_device, const 
     info.enabledExtensionCount = count;
     info.ppEnabledExtensionNames = names;
 
+    /* Temporarily unlink present_id/present_wait feature structs so the host ICD never sees them. */
+    prev = (VkBaseOutStructure **)&info.pNext;
+    while (*prev)
+    {
+        VkBaseOutStructure *cur = *prev;
+        if (is_present_wait_feature_stype( cur->sType ) && stripped_count < ARRAY_SIZE(stripped))
+        {
+            stripped[stripped_count].link = prev;
+            stripped[stripped_count].node = cur;
+            stripped_count++;
+            *prev = cur->pNext;
+            continue;
+        }
+        prev = &cur->pNext;
+    }
+
     res = host_vkCreateDevice( physical_device, &info, allocator, ret );
+    while (stripped_count--) *stripped[stripped_count].link = stripped[stripped_count].node;
     free( names );
     free( host );
     if (res || !swapchain) return res;
 
     if (!(device = calloc( 1, sizeof(*device) ))) goto failed;
     device->handle = *ret;
+    device->has_present_wait = has_present_wait;
+    device->has_present_wait2 = has_present_wait2;
     if (host_vkGetPhysicalDeviceProperties)
     {
         VkPhysicalDeviceProperties props;
@@ -722,7 +1176,8 @@ static VkResult android_vkCreateDevice( VkPhysicalDevice physical_device, const 
     pthread_mutex_lock( &devices_lock );
     list_add_tail( &devices, &device->entry );
     pthread_mutex_unlock( &devices_lock );
-    TRACE( "device %p with swapchain support\n", device->handle );
+    TRACE( "device %p with swapchain support (present_wait=%u present_wait2=%u)\n",
+           device->handle, device->has_present_wait, device->has_present_wait2 );
     return VK_SUCCESS;
 
 failed:
@@ -733,8 +1188,11 @@ failed:
 
 static void android_vkDestroyDevice( VkDevice handle, const VkAllocationCallbacks *allocator )
 {
-    PFN_vkDestroyDevice destroy = (void *)host_vkGetDeviceProcAddr( handle, "vkDestroyDevice" );
+    PFN_vkDestroyDevice destroy;
     struct device *device;
+
+    if (!handle) return;
+    destroy = (void *)host_vkGetDeviceProcAddr( handle, "vkDestroyDevice" );
 
     if ((device = find_device( handle )))
     {
@@ -838,13 +1296,34 @@ static const VkSurfaceFormatKHR *get_surface_formats( uint32_t *count )
     return supported_surface_formats;
 }
 
+static void surface_wake_locked( struct surface *surface )
+{
+    pthread_cond_broadcast( &surface->cond );
+    if (surface->polling && surface->wake_fd >= 0)
+    {
+        uint64_t one = 1;
+        while (write( surface->wake_fd, &one, sizeof(one) ) < 0 && errno == EINTR) /* retry */;
+    }
+}
+
+static void swapchain_signal_retire_locked( struct swapchain *swapchain )
+{
+    if (swapchain->retire_fd >= 0)
+    {
+        uint64_t one = 1;
+        while (write( swapchain->retire_fd, &one, sizeof(one) ) < 0 && errno == EINTR) /* retry */;
+    }
+}
+
 static void surface_destroy( struct client_surface *client )
 {
     struct surface *surface = CONTAINING_RECORD( client, struct surface, client );
 
     TRACE( "%s\n", debugstr_client_surface( client ) );
     if (surface->socket >= 0) close( surface->socket );
+    if (surface->wake_fd >= 0) close( surface->wake_fd );
     if (surface->window) release_ioctl_window( surface->window );
+    pthread_cond_destroy( &surface->cond );
     pthread_mutex_destroy( &surface->lock );
 }
 
@@ -872,14 +1351,20 @@ static const struct client_surface_funcs surface_funcs =
 static VkResult android_vulkan_surface_create( HWND hwnd, BOOL raw, const struct vulkan_instance *instance,
                                                VkSurfaceKHR *handle, struct client_surface **client )
 {
+    pthread_condattr_t cond_attr;
     struct surface *surface;
 
     TRACE( "hwnd %p, raw %u, instance %p\n", hwnd, raw, instance );
 
     if (!(surface = client_surface_create( sizeof(*surface), &surface_funcs, hwnd ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
     pthread_mutex_init( &surface->lock, NULL );
+    pthread_condattr_init( &cond_attr );
+    pthread_condattr_setclock( &cond_attr, CLOCK_MONOTONIC );
+    pthread_cond_init( &surface->cond, &cond_attr );
+    pthread_condattr_destroy( &cond_attr );
     list_init( &surface->swapchains );
     surface->socket = -1;
+    surface->wake_fd = eventfd( 0, EFD_NONBLOCK | EFD_CLOEXEC );
 
     /* the window gets a client view in the host; its surface is where the presenter puts our images */
     if ((surface->window = get_client_window( hwnd ))) surface->socket = ioctl_present_connect( hwnd );
@@ -895,11 +1380,15 @@ static VkResult android_vulkan_surface_create( HWND hwnd, BOOL raw, const struct
 static void android_vkDestroySurfaceKHR( VkInstance instance, VkSurfaceKHR handle, const VkAllocationCallbacks *allocator )
 {
     struct surface *surface = surface_from_handle( handle );
+    struct swapchain *swapchain;
 
     if (!surface) return;
     /* the memory is win32u's client surface; tell the host now, the layer goes with the socket */
     pthread_mutex_lock( &surface->lock );
     if (surface->socket >= 0) shutdown( surface->socket, SHUT_RDWR );
+    LIST_FOR_EACH_ENTRY( swapchain, &surface->swapchains, struct swapchain, entry )
+        swapchain_signal_retire_locked( swapchain );
+    surface_wake_locked( surface );
     pthread_mutex_unlock( &surface->lock );
 }
 
@@ -943,8 +1432,26 @@ static VkResult android_vkGetPhysicalDeviceSurfaceCapabilities2KHR( VkPhysicalDe
                                                                     const VkPhysicalDeviceSurfaceInfo2KHR *info,
                                                                     VkSurfaceCapabilities2KHR *caps )
 {
-    /* nothing chained to either is ours to answer: the extensions that define such structures are hidden */
-    return android_vkGetPhysicalDeviceSurfaceCapabilitiesKHR( physical_device, info->surface, &caps->surfaceCapabilities );
+    VkBaseOutStructure *chained;
+    VkResult res;
+
+    if ((res = android_vkGetPhysicalDeviceSurfaceCapabilitiesKHR( physical_device, info->surface, &caps->surfaceCapabilities )))
+        return res;
+    for (chained = caps->pNext; chained; chained = chained->pNext)
+    {
+        switch (chained->sType)
+        {
+        case VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR:
+            ((VkSurfaceCapabilitiesPresentId2KHR *)chained)->presentId2Supported = VK_TRUE;
+            break;
+        case VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR:
+            ((VkSurfaceCapabilitiesPresentWait2KHR *)chained)->presentWait2Supported = VK_TRUE;
+            break;
+        default:
+            break;
+        }
+    }
+    return VK_SUCCESS;
 }
 
 static VkResult android_vkGetPhysicalDeviceSurfaceFormatsKHR( VkPhysicalDevice physical_device, VkSurfaceKHR surface,
@@ -1028,11 +1535,103 @@ static VkResult android_vkGetDeviceGroupSurfacePresentModesKHR( VkDevice device,
 
 /* Swapchains */
 
+static BOOL fence_signaled( int fd )
+{
+    struct pollfd pfd;
+
+    if (fd < 0) return TRUE;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    return poll( &pfd, 1, 0 ) > 0;
+}
+
+/* Advances completed_present_id past any pending present whose fence has signaled. Called with surface locked. */
+static void prune_pending_presents( struct swapchain *swapchain )
+{
+    uint32_t i, out = 0;
+
+    for (i = 0; i < swapchain->pending_present_count; i++)
+    {
+        if (fence_signaled( swapchain->pending_presents[i].fence ))
+        {
+            if (swapchain->pending_presents[i].id > swapchain->completed_present_id)
+                swapchain->completed_present_id = swapchain->pending_presents[i].id;
+            if (swapchain->pending_presents[i].fence >= 0) close( swapchain->pending_presents[i].fence );
+        }
+        else swapchain->pending_presents[out++] = swapchain->pending_presents[i];
+    }
+    swapchain->pending_present_count = out;
+
+    /* Per VK_KHR_present_wait: completion of presentId X implies all earlier presentId < X are complete. */
+    out = 0;
+    for (i = 0; i < swapchain->pending_present_count; i++)
+    {
+        if (swapchain->pending_presents[i].id <= swapchain->completed_present_id)
+        {
+            if (swapchain->pending_presents[i].fence >= 0) close( swapchain->pending_presents[i].fence );
+        }
+        else swapchain->pending_presents[out++] = swapchain->pending_presents[i];
+    }
+    swapchain->pending_present_count = out;
+}
+
+/* Records a host PRESENT_COMPLETE message. Takes ownership of fence. Called with surface locked. */
+static void record_present_complete( struct swapchain *swapchain, uint64_t present_id, int fence )
+{
+    uint32_t i, pos;
+
+    if (!present_id)
+    {
+        if (fence >= 0) close( fence );
+        return;
+    }
+    prune_pending_presents( swapchain );
+    if (present_id <= swapchain->completed_present_id)
+    {
+        if (fence >= 0) close( fence );
+        return;
+    }
+    if (fence < 0 || fence_signaled( fence ))
+    {
+        if (fence >= 0) close( fence );
+        swapchain->completed_present_id = present_id;
+        prune_pending_presents( swapchain );
+        return;
+    }
+    for (i = 0; i < swapchain->pending_present_count; i++)
+    {
+        if (swapchain->pending_presents[i].id == present_id)
+        {
+            if (swapchain->pending_presents[i].fence >= 0) close( swapchain->pending_presents[i].fence );
+            swapchain->pending_presents[i].fence = fence;
+            return;
+        }
+    }
+    if (swapchain->pending_present_count == ARRAY_SIZE(swapchain->pending_presents))
+    {
+        if (swapchain->pending_presents[0].fence >= 0) close( swapchain->pending_presents[0].fence );
+        memmove( swapchain->pending_presents, swapchain->pending_presents + 1,
+                 (swapchain->pending_present_count - 1) * sizeof(*swapchain->pending_presents) );
+        swapchain->pending_present_count--;
+    }
+    pos = swapchain->pending_present_count;
+    while (pos > 0 && swapchain->pending_presents[pos - 1].id > present_id)
+    {
+        swapchain->pending_presents[pos] = swapchain->pending_presents[pos - 1];
+        pos--;
+    }
+    swapchain->pending_presents[pos].id = present_id;
+    swapchain->pending_presents[pos].fence = fence;
+    swapchain->pending_present_count++;
+}
+
 /* Takes the messages the host sent. Called with the surface locked. Returns FALSE once the host is gone. */
-static BOOL read_releases( struct surface *surface )
+static BOOL read_host_messages( struct surface *surface )
 {
     struct present_message msg;
     struct swapchain *swapchain;
+    BOOL changed = FALSE;
     int fd, ret;
 
     if (surface->socket < 0) return FALSE;
@@ -1051,17 +1650,33 @@ static BOOL read_releases( struct surface *surface )
                 image->release_fence = fd;
                 image->display_fence = (msg.flags & PRESENT_RELEASE_DISPLAY) != 0;
                 fd = -1;
+                changed = TRUE;
+                break;
+            }
+        }
+        else if (msg.type == PRESENT_COMPLETE)
+        {
+            LIST_FOR_EACH_ENTRY( swapchain, &surface->swapchains, struct swapchain, entry )
+            {
+                if (swapchain->id != msg.swapchain) continue;
+                record_present_complete( swapchain, msg.present_id, fd );
+                fd = -1;
+                changed = TRUE;
                 break;
             }
         }
         /* an image of a swapchain that is gone, or something we do not know */
         if (fd >= 0) close( fd );
     }
+    if (changed) pthread_cond_broadcast( &surface->cond );
     if (ret < 0)
     {
         WARN( "surface %p lost its presenter\n", surface );
         close( surface->socket );
         surface->socket = -1;
+        LIST_FOR_EACH_ENTRY( swapchain, &surface->swapchains, struct swapchain, entry )
+            swapchain_signal_retire_locked( swapchain );
+        surface_wake_locked( surface );
         return FALSE;
     }
     return TRUE;
@@ -1080,6 +1695,14 @@ static void destroy_images( struct swapchain *swapchain )
         if (image->memory) device->p_vkFreeMemory( device->handle, image->memory, NULL );
         if (image->buffer) pAHardwareBuffer_release( image->buffer );
         if (image->release_fence >= 0) close( image->release_fence );
+    }
+    for (i = 0; i < swapchain->pending_present_count; i++)
+        if (swapchain->pending_presents[i].fence >= 0) close( swapchain->pending_presents[i].fence );
+    swapchain->pending_present_count = 0;
+    if (swapchain->retire_fd >= 0)
+    {
+        close( swapchain->retire_fd );
+        swapchain->retire_fd = -1;
     }
 }
 
@@ -1200,7 +1823,7 @@ static VkResult android_vkCreateSwapchainKHR( VkDevice handle, const VkSwapchain
     struct present_message msg = {.type = PRESENT_CREATE};
     VkResult res = VK_SUCCESS;
     uint32_t i;
-    BOOL fifo;
+    BOOL fifo, immediate;
 
     TRACE( "device %p, surface %p, %ux%u, format %d, min images %u, mode %d, usage %#x, flags %#x, old %p\n", handle, surface,
            info->imageExtent.width, info->imageExtent.height, info->imageFormat, info->minImageCount, info->presentMode,
@@ -1219,6 +1842,7 @@ static VkResult android_vkCreateSwapchainKHR( VkDevice handle, const VkSwapchain
 
     if (!(swapchain = calloc( 1, sizeof(*swapchain) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
     for (i = 0; i < PRESENT_MAX_IMAGES; i++) swapchain->images[i].release_fence = -1;
+    swapchain->retire_fd = eventfd( 0, EFD_NONBLOCK | EFD_CLOEXEC );
     swapchain->device = device;
     swapchain->surface = surface;
     swapchain->extent = info->imageExtent;
@@ -1227,13 +1851,19 @@ static VkResult android_vkCreateSwapchainKHR( VkDevice handle, const VkSwapchain
      * fences across a two-VSync DPU pipeline, one waiting in the host, and one for the application
      * to draw without stalling on a display fence. */
     fifo = shows_every_frame( info->presentMode );
+    immediate = !fifo && is_immediate_present( info->presentMode );
     swapchain->count = min( max( info->minImageCount, fifo ? 3 : 6 ), PRESENT_MAX_IMAGES );
     for (i = 0; i < swapchain->count && !res; i++) res = create_image( swapchain, &swapchain->images[i], info );
     if (res) goto failed;
 
     pthread_mutex_lock( &surface->lock );
-    if (old) old->retired = TRUE;
-    if (!read_releases( surface )) res = VK_ERROR_SURFACE_LOST_KHR;
+    if (old)
+    {
+        old->retired = TRUE;
+        swapchain_signal_retire_locked( old );
+        surface_wake_locked( surface );
+    }
+    if (!read_host_messages( surface )) res = VK_ERROR_SURFACE_LOST_KHR;
     else
     {
         msg.swapchain = swapchain->id = ++surface->next_id;
@@ -1243,6 +1873,7 @@ static VkResult android_vkCreateSwapchainKHR( VkDevice handle, const VkSwapchain
         /* PRE_MULTIPLIED is the only alpha that would reach the screen, and the surface does not offer it */
         msg.flags = PRESENT_OPAQUE;
         if (fifo) msg.flags |= PRESENT_FIFO;
+        if (immediate) msg.flags |= PRESENT_IMMEDIATE;
         if (present_send( surface->socket, &msg, -1 )) res = VK_ERROR_SURFACE_LOST_KHR;
         for (i = 0; i < swapchain->count && !res; i++)
             if (pAHardwareBuffer_sendHandleToUnixSocket( swapchain->images[i].buffer, surface->socket ))
@@ -1279,6 +1910,9 @@ static void android_vkDestroySwapchainKHR( VkDevice handle, VkSwapchainKHR swapc
     TRACE( "swapchain %p, id %d\n", swapchain, swapchain->id );
 
     pthread_mutex_lock( &surface->lock );
+    swapchain->retired = TRUE;
+    swapchain_signal_retire_locked( swapchain );
+    surface_wake_locked( surface );
     list_remove( &swapchain->entry );
     msg.swapchain = swapchain->id;
     if (surface->socket >= 0) present_send( surface->socket, &msg, -1 );
@@ -1327,7 +1961,18 @@ static VkResult signal_acquire( struct device *device, int fence, VkSemaphore se
     /* a successful import owns the descriptor; -1 imports as already signaled */
     if (semaphore_handle)
     {
-        semaphore_info.fd = (fence >= 0 && fence_handle) ? dup( fence ) : fence;
+        if (fence >= 0 && fence_handle)
+        {
+            semaphore_info.fd = fcntl( fence, F_DUPFD_CLOEXEC, 0 );
+            if (semaphore_info.fd < 0)
+            {
+                ERR( "failed to dup release fence: %s\n", strerror( errno ) );
+                close( fence );
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+        }
+        else semaphore_info.fd = fence;
+
         if ((res = device->p_vkImportSemaphoreFdKHR( device->handle, &semaphore_info )))
         {
             ERR( "vkImportSemaphoreFdKHR failed, res %d\n", res );
@@ -1345,35 +1990,138 @@ static VkResult signal_acquire( struct device *device, int fence, VkSemaphore se
     return res;
 }
 
-static BOOL fence_signaled( int fd )
+/* Computes a CLOCK_MONOTONIC absolute deadline for timeout_ns. Returns TRUE if finite, FALSE if infinite. */
+static BOOL compute_deadline( uint64_t timeout_ns, struct timespec *deadline )
 {
-    struct pollfd pfd;
+    uint64_t add_sec, add_nsec;
 
-    if (fd < 0) return TRUE;
-    pfd.fd = fd;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    return poll( &pfd, 1, 0 ) > 0;
+    if (timeout_ns == UINT64_MAX) return FALSE;
+    add_sec = timeout_ns / 1000000000ULL;
+    add_nsec = timeout_ns % 1000000000ULL;
+    /* Huge finite timeouts (> ~31 years) cannot overflow timespec; treat as infinite. */
+    if (add_sec > 1000000000ULL) return FALSE;
+    clock_gettime( CLOCK_MONOTONIC, deadline );
+    if (deadline->tv_nsec + (long)add_nsec >= 1000000000L)
+    {
+        deadline->tv_nsec = deadline->tv_nsec + (long)add_nsec - 1000000000L;
+        add_sec++;
+    }
+    else deadline->tv_nsec += (long)add_nsec;
+    deadline->tv_sec += (time_t)add_sec;
+    return TRUE;
+}
+
+/* Computes remaining relative duration until deadline. Returns FALSE if already expired. */
+static BOOL remaining_timespec( const struct timespec *deadline, struct timespec *rem )
+{
+    struct timespec now;
+
+    clock_gettime( CLOCK_MONOTONIC, &now );
+    if (now.tv_sec > deadline->tv_sec || (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec))
+        return FALSE;
+    rem->tv_sec = deadline->tv_sec - now.tv_sec;
+    rem->tv_nsec = deadline->tv_nsec - now.tv_nsec;
+    if (rem->tv_nsec < 0)
+    {
+        rem->tv_nsec += 1000000000L;
+        rem->tv_sec--;
+    }
+    return TRUE;
+}
+
+/* Waits for host messages or state changes on surface using leader-follower polling so concurrent
+ * AcquireNextImage and WaitForPresent calls never steal each other's wakeups.
+ * Called with surface->lock held; returns with surface->lock held. */
+static VkResult wait_surface_locked( struct surface *surface, BOOL has_deadline, const struct timespec *deadline )
+{
+    if (surface->socket < 0) return VK_ERROR_SURFACE_LOST_KHR;
+
+    if (!surface->polling)
+    {
+        struct pollfd pfds[2];
+        struct timespec rem;
+        const struct timespec *tsp = NULL;
+        int sock_dup = fcntl( surface->socket, F_DUPFD_CLOEXEC, 0 );
+        int wake_dup = surface->wake_fd >= 0 ? fcntl( surface->wake_fd, F_DUPFD_CLOEXEC, 0 ) : -1;
+        int nfds = 1, pret;
+
+        if (sock_dup < 0)
+        {
+            if (wake_dup >= 0) close( wake_dup );
+            return VK_ERROR_SURFACE_LOST_KHR;
+        }
+        pfds[0].fd = sock_dup;
+        pfds[0].events = POLLIN;
+        if (wake_dup >= 0)
+        {
+            pfds[1].fd = wake_dup;
+            pfds[1].events = POLLIN;
+            nfds = 2;
+        }
+        surface->polling = TRUE;
+        pthread_mutex_unlock( &surface->lock );
+
+        if (has_deadline)
+        {
+            if (!remaining_timespec( deadline, &rem ))
+            {
+                close( sock_dup );
+                if (wake_dup >= 0) close( wake_dup );
+                pthread_mutex_lock( &surface->lock );
+                surface->polling = FALSE;
+                pthread_cond_broadcast( &surface->cond );
+                return VK_TIMEOUT;
+            }
+            tsp = &rem;
+        }
+
+        pret = ppoll( pfds, nfds, tsp, NULL );
+        close( sock_dup );
+        if (wake_dup >= 0) close( wake_dup );
+
+        pthread_mutex_lock( &surface->lock );
+        if (surface->wake_fd >= 0)
+        {
+            uint64_t val;
+            while (read( surface->wake_fd, &val, sizeof(val) ) > 0) /* drain */;
+        }
+        surface->polling = FALSE;
+        pthread_cond_broadcast( &surface->cond );
+        if (pret < 0 && errno != EINTR) return VK_ERROR_SURFACE_LOST_KHR;
+        return pret == 0 ? VK_TIMEOUT : VK_SUCCESS;
+    }
+
+    if (!has_deadline)
+    {
+        pthread_cond_wait( &surface->cond, &surface->lock );
+        return VK_SUCCESS;
+    }
+    return pthread_cond_timedwait( &surface->cond, &surface->lock, deadline ) == ETIMEDOUT ? VK_TIMEOUT : VK_SUCCESS;
 }
 
 static VkResult acquire_image( struct device *device, struct swapchain *swapchain, uint64_t timeout,
                                VkSemaphore semaphore, VkFence fence, uint32_t *index )
 {
     struct surface *surface = swapchain->surface;
-    struct timespec start, now;
+    struct timespec deadline, rem;
+    BOOL has_deadline = timeout ? compute_deadline( timeout, &deadline ) : FALSE;
     uint32_t i, chosen;
 
-    clock_gettime( CLOCK_MONOTONIC, &start );
+    pthread_mutex_lock( &surface->lock );
     for (;;)
     {
-        struct pollfd pfd = {.events = POLLIN};
-        VkResult res = VK_SUCCESS;
-        int wait = -1;
+        VkResult res;
 
-        pthread_mutex_lock( &surface->lock );
-        if (swapchain->retired) res = VK_ERROR_OUT_OF_DATE_KHR;
-        else if (!read_releases( surface )) res = VK_ERROR_SURFACE_LOST_KHR;
-        else
+        if (swapchain->retired)
+        {
+            pthread_mutex_unlock( &surface->lock );
+            return VK_ERROR_OUT_OF_DATE_KHR;
+        }
+        if (!read_host_messages( surface ))
+        {
+            pthread_mutex_unlock( &surface->lock );
+            return VK_ERROR_SURFACE_LOST_KHR;
+        }
         {
             uint32_t best_tier = 3;
 
@@ -1405,26 +2153,25 @@ static VkResult acquire_image( struct device *device, struct swapchain *swapchai
                 *index = chosen;
                 return signal_acquire( device, release_fence, semaphore, fence );
             }
-            /* our own descriptor: the surface's may be closed, and its number reused, while we wait */
-            if ((pfd.fd = dup( surface->socket )) < 0) res = VK_ERROR_SURFACE_LOST_KHR;
         }
-        pthread_mutex_unlock( &surface->lock );
-        if (res) return res;
 
         /* every image is with the application or the host: wait for the host to send one back */
-        if (!timeout) res = VK_NOT_READY;
-        else if (timeout != UINT64_MAX)
+        if (!timeout)
         {
-            uint64_t elapsed;
-
-            clock_gettime( CLOCK_MONOTONIC, &now );
-            elapsed = (now.tv_sec - start.tv_sec) * (uint64_t)1000000000 + now.tv_nsec - start.tv_nsec;
-            if (elapsed >= timeout) res = VK_TIMEOUT;
-            else wait = min( (timeout - elapsed + 999999) / 1000000, (uint64_t)INT_MAX );
+            pthread_mutex_unlock( &surface->lock );
+            return VK_NOT_READY;
         }
-        if (!res && poll( &pfd, 1, wait ) < 0 && errno != EINTR) res = VK_ERROR_SURFACE_LOST_KHR;
-        close( pfd.fd );
-        if (res) return res;
+        if (has_deadline && !remaining_timespec( &deadline, &rem ))
+        {
+            pthread_mutex_unlock( &surface->lock );
+            return VK_TIMEOUT;
+        }
+        res = wait_surface_locked( surface, has_deadline, &deadline );
+        if (res == VK_ERROR_SURFACE_LOST_KHR)
+        {
+            pthread_mutex_unlock( &surface->lock );
+            return res;
+        }
     }
 }
 
@@ -1442,9 +2189,10 @@ static VkResult android_vkAcquireNextImage2KHR( VkDevice handle, const VkAcquire
 }
 
 /* Hands an acquired image to the host. The fence stays the caller's. */
-static VkResult present_image( struct swapchain *swapchain, uint32_t index, int fence )
+static VkResult present_image( struct swapchain *swapchain, uint32_t index, int fence, uint64_t present_id )
 {
-    struct present_message msg = {.type = PRESENT_FRAME, .swapchain = swapchain->id, .image = index};
+    struct present_message msg = {.type = PRESENT_FRAME, .swapchain = swapchain->id, .image = index,
+                                  .present_id = present_id};
     struct surface *surface = swapchain->surface;
     VkResult res = VK_SUCCESS;
 
@@ -1460,7 +2208,7 @@ static VkResult present_image( struct swapchain *swapchain, uint32_t index, int 
         swapchain->images[index].state = IMAGE_FREE;
         res = VK_ERROR_OUT_OF_DATE_KHR;
     }
-    else if (!read_releases( surface ) || present_send( surface->socket, &msg, fence ))
+    else if (!read_host_messages( surface ) || present_send( surface->socket, &msg, fence ))
     {
         swapchain->images[index].state = IMAGE_FREE;
         res = VK_ERROR_SURFACE_LOST_KHR;
@@ -1468,6 +2216,26 @@ static VkResult present_image( struct swapchain *swapchain, uint32_t index, int 
     else swapchain->images[index].state = IMAGE_PRESENTED;
     pthread_mutex_unlock( &surface->lock );
     return res;
+}
+
+static uint64_t present_id_for_swapchain( const VkPresentInfoKHR *info, uint32_t index )
+{
+    const VkBaseInStructure *chained;
+
+    for (chained = info->pNext; chained; chained = chained->pNext)
+    {
+        if (chained->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR)
+        {
+            const VkPresentIdKHR *pid = (const VkPresentIdKHR *)chained;
+            if (pid->pPresentIds && index < pid->swapchainCount) return pid->pPresentIds[index];
+        }
+        else if (chained->sType == VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR)
+        {
+            const VkPresentId2KHR *pid = (const VkPresentId2KHR *)chained;
+            if (pid->pPresentIds && index < pid->swapchainCount) return pid->pPresentIds[index];
+        }
+    }
+    return 0;
 }
 
 static VkResult android_vkQueuePresentKHR( VkQueue queue, const VkPresentInfoKHR *info )
@@ -1514,14 +2282,120 @@ static VkResult android_vkQueuePresentKHR( VkQueue queue, const VkPresentInfoKHR
 
     for (i = 0; i < info->swapchainCount; i++)
     {
+        uint64_t present_id = present_id_for_swapchain( info, i );
         wait_for_frame_rate( swapchain_from_handle( info->pSwapchains[i] ) );
-        res = present_image( swapchain_from_handle( info->pSwapchains[i] ), info->pImageIndices[i], fence );
+        res = present_image( swapchain_from_handle( info->pSwapchains[i] ), info->pImageIndices[i], fence, present_id );
         if (info->pResults) info->pResults[i] = res;
         if (res < 0 && ret >= 0) ret = res;
         else if (res > 0 && !ret) ret = res;
     }
     if (fence >= 0) close( fence );
     return ret;
+}
+
+static VkResult wait_for_present( struct swapchain *swapchain, uint64_t present_id, uint64_t timeout )
+{
+    struct surface *surface = swapchain->surface;
+    struct timespec deadline, rem;
+    BOOL has_deadline;
+
+    if (!present_id) return VK_SUCCESS;
+    has_deadline = timeout ? compute_deadline( timeout, &deadline ) : FALSE;
+
+    pthread_mutex_lock( &surface->lock );
+    for (;;)
+    {
+        uint32_t i;
+        int fence_dup = -1, retire_dup = -1;
+        VkResult res;
+
+        if (swapchain->retired)
+        {
+            pthread_mutex_unlock( &surface->lock );
+            return VK_ERROR_OUT_OF_DATE_KHR;
+        }
+        if (!read_host_messages( surface ))
+        {
+            pthread_mutex_unlock( &surface->lock );
+            return VK_ERROR_SURFACE_LOST_KHR;
+        }
+        prune_pending_presents( swapchain );
+        if (swapchain->completed_present_id >= present_id)
+        {
+            pthread_mutex_unlock( &surface->lock );
+            return VK_SUCCESS;
+        }
+        if (!timeout || (has_deadline && !remaining_timespec( &deadline, &rem )))
+        {
+            pthread_mutex_unlock( &surface->lock );
+            return VK_TIMEOUT;
+        }
+
+        /* Phase 2: host already sent PRESENT_COMPLETE for an id >= present_id; wait directly on its sync fence. */
+        for (i = 0; i < swapchain->pending_present_count; i++)
+        {
+            if (swapchain->pending_presents[i].id >= present_id)
+            {
+                fence_dup = fcntl( swapchain->pending_presents[i].fence, F_DUPFD_CLOEXEC, 0 );
+                retire_dup = swapchain->retire_fd >= 0 ? fcntl( swapchain->retire_fd, F_DUPFD_CLOEXEC, 0 ) : -1;
+                break;
+            }
+        }
+        if (fence_dup >= 0)
+        {
+            struct pollfd pfds[2];
+            int nfds = 1;
+            const struct timespec *tsp = NULL;
+
+            pthread_mutex_unlock( &surface->lock );
+            pfds[0].fd = fence_dup;
+            pfds[0].events = POLLIN;
+            if (retire_dup >= 0)
+            {
+                pfds[1].fd = retire_dup;
+                pfds[1].events = POLLIN;
+                nfds = 2;
+            }
+            if (has_deadline)
+            {
+                if (!remaining_timespec( &deadline, &rem ))
+                {
+                    close( fence_dup );
+                    if (retire_dup >= 0) close( retire_dup );
+                    pthread_mutex_lock( &surface->lock );
+                    continue;
+                }
+                tsp = &rem;
+            }
+            ppoll( pfds, nfds, tsp, NULL );
+            close( fence_dup );
+            if (retire_dup >= 0) close( retire_dup );
+            pthread_mutex_lock( &surface->lock );
+            continue;
+        }
+
+        /* Phase 1: waiting for host to deliver PRESENT_COMPLETE. */
+        res = wait_surface_locked( surface, has_deadline, &deadline );
+        if (res == VK_ERROR_SURFACE_LOST_KHR)
+        {
+            pthread_mutex_unlock( &surface->lock );
+            return res;
+        }
+    }
+}
+
+static VkResult android_vkWaitForPresentKHR( VkDevice handle, VkSwapchainKHR swapchain_handle,
+                                             uint64_t present_id, uint64_t timeout )
+{
+    struct swapchain *swapchain = swapchain_from_handle( swapchain_handle );
+    return wait_for_present( swapchain, present_id, timeout );
+}
+
+static VkResult android_vkWaitForPresent2KHR( VkDevice handle, VkSwapchainKHR swapchain_handle,
+                                              const VkPresentWait2InfoKHR *info )
+{
+    struct swapchain *swapchain = swapchain_from_handle( swapchain_handle );
+    return wait_for_present( swapchain, info->presentId, info->timeout );
 }
 
 
@@ -1547,6 +2421,10 @@ entry_points[] =
     {"vkEnumerateDeviceExtensionProperties", android_vkEnumerateDeviceExtensionProperties,
      (void **)&host_vkEnumerateDeviceExtensionProperties},
     {"vkCreateDevice", android_vkCreateDevice, (void **)&host_vkCreateDevice},
+    {"vkGetPhysicalDeviceFeatures2", android_vkGetPhysicalDeviceFeatures2,
+     (void **)&host_vkGetPhysicalDeviceFeatures2},
+    {"vkGetPhysicalDeviceFeatures2KHR", android_vkGetPhysicalDeviceFeatures2KHR,
+     (void **)&host_vkGetPhysicalDeviceFeatures2KHR},
     {"vkDestroySurfaceKHR", android_vkDestroySurfaceKHR},
     {"vkGetPhysicalDeviceSurfaceSupportKHR", android_vkGetPhysicalDeviceSurfaceSupportKHR},
     {"vkGetPhysicalDeviceSurfaceCapabilitiesKHR", android_vkGetPhysicalDeviceSurfaceCapabilitiesKHR},
@@ -1564,6 +2442,8 @@ entry_points[] =
     {"vkAcquireNextImageKHR", android_vkAcquireNextImageKHR, NULL, TRUE},
     {"vkAcquireNextImage2KHR", android_vkAcquireNextImage2KHR, NULL, TRUE},
     {"vkQueuePresentKHR", android_vkQueuePresentKHR, NULL, TRUE},
+    {"vkWaitForPresentKHR", android_vkWaitForPresentKHR, NULL, TRUE},
+    {"vkWaitForPresent2KHR", android_vkWaitForPresent2KHR, NULL, TRUE},
 };
 
 /* Host entry points for its own surfaces and swapchains, and for the hidden extensions: nothing may reach them. */
@@ -1576,8 +2456,6 @@ static BOOL is_hidden_entry_point( const char *name )
         "vkGetSwapchainStatusKHR",
         "vkReleaseSwapchainImagesEXT",
         "vkReleaseSwapchainImagesKHR",
-        "vkWaitForPresentKHR",
-        "vkWaitForPresent2KHR",
         "vkSetHdrMetadataEXT",
         "vkGetRefreshCycleDurationGOOGLE",
         "vkGetPastPresentationTimingGOOGLE",
@@ -1616,6 +2494,16 @@ static PFN_vkVoidFunction android_vkGetDeviceProcAddr( VkDevice device, const ch
     unsigned int i;
 
     if (is_hidden_entry_point( name )) return NULL;
+    if (!strcmp( name, "vkWaitForPresentKHR" ))
+    {
+        struct device *dev = find_device( device );
+        return (dev && dev->has_present_wait) ? (PFN_vkVoidFunction)android_vkWaitForPresentKHR : NULL;
+    }
+    if (!strcmp( name, "vkWaitForPresent2KHR" ))
+    {
+        struct device *dev = find_device( device );
+        return (dev && dev->has_present_wait2) ? (PFN_vkVoidFunction)android_vkWaitForPresent2KHR : NULL;
+    }
     for (i = 0; i < ARRAY_SIZE(entry_points); i++)
         if (entry_points[i].device && !strcmp( entry_points[i].name, name )) return entry_points[i].func;
     return host_vkGetDeviceProcAddr( device, name );
@@ -1626,6 +2514,7 @@ static void android_wrap_host_proc_addr( PFN_vkGetInstanceProcAddr *instance_pro
     const char *hal = getenv( "WINE_ANDROID_VULKAN_HAL" );
 
     if (hal && *hal) load_hal_driver( hal, instance_proc_addr, device_proc_addr );
+    maybe_load_vulkan_layer( instance_proc_addr, device_proc_addr );
     host_vkGetInstanceProcAddr = *instance_proc_addr;
     host_vkGetDeviceProcAddr = *device_proc_addr;
     /* the global functions; the others are kept when win32u looks them up for an instance */

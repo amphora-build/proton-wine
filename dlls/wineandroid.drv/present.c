@@ -30,7 +30,9 @@
 #include <poll.h>
 #include <stdarg.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ntstatus.h"
@@ -43,6 +45,94 @@
 /* This side runs in the Java process, where Wine's debug channels do not exist. */
 #define LOG( prio, fmt, ... ) \
     p__android_log_print( ANDROID_LOG_ ## prio, "wineandroid.drv", "%s: " fmt, __func__, ##__VA_ARGS__ )
+
+#define PRESENT_RING_SIZE 128
+
+static pthread_mutex_t present_stats_lock = PTHREAD_MUTEX_INITIALIZER;
+static int64_t present_ring[PRESENT_RING_SIZE];
+static unsigned int present_ring_head;
+static unsigned int present_ring_count;
+static BOOL present_first_notified;
+static int present_first_fd = -1;
+static JNIEnv *present_looper_env;
+
+static int present_first_looper_cb( int fd, int events, void *data )
+{
+    uint64_t val;
+    ssize_t r = read( fd, &val, sizeof(val) );
+    (void)r;
+    if (present_looper_env) device_call_frame_presented( present_looper_env );
+    return 1;
+}
+
+void present_init( ALooper *looper, JNIEnv *env )
+{
+    present_looper_env = env;
+    if (present_first_fd >= 0) return;
+    present_first_fd = eventfd( 0, EFD_NONBLOCK | EFD_CLOEXEC );
+    if (present_first_fd >= 0 && looper)
+        pALooper_addFd( looper, present_first_fd, present_first_fd, ALOOPER_EVENT_INPUT,
+                        present_first_looper_cb, NULL );
+}
+
+static void present_record_frame( void )
+{
+    struct timespec ts;
+    int64_t now_ns;
+
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    now_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+
+    pthread_mutex_lock( &present_stats_lock );
+    present_ring[present_ring_head] = now_ns;
+    present_ring_head = (present_ring_head + 1) % PRESENT_RING_SIZE;
+    if (present_ring_count < PRESENT_RING_SIZE) present_ring_count++;
+    pthread_mutex_unlock( &present_stats_lock );
+}
+
+static void present_notify_first_frame( void )
+{
+    BOOL notify = FALSE;
+
+    pthread_mutex_lock( &present_stats_lock );
+    if (!present_first_notified)
+    {
+        present_first_notified = TRUE;
+        notify = TRUE;
+    }
+    pthread_mutex_unlock( &present_stats_lock );
+
+    if (notify && present_first_fd >= 0)
+    {
+        uint64_t one = 1;
+        ssize_t r = write( present_first_fd, &one, sizeof(one) );
+        (void)r;
+    }
+}
+
+jint present_drain_jni( JNIEnv *env, jobject obj, jlongArray out )
+{
+    int64_t tmp[PRESENT_RING_SIZE];
+    jsize cap;
+    unsigned int count, start, i;
+
+    if (!out) return 0;
+    cap = (*env)->GetArrayLength( env, out );
+    if (cap <= 0) return 0;
+
+    pthread_mutex_lock( &present_stats_lock );
+    count = present_ring_count;
+    if (count > (unsigned int)cap) count = (unsigned int)cap;
+    start = (present_ring_head + PRESENT_RING_SIZE - count) % PRESENT_RING_SIZE;
+    for (i = 0; i < count; i++)
+        tmp[i] = present_ring[(start + i) % PRESENT_RING_SIZE];
+    present_ring_count = 0;
+    pthread_mutex_unlock( &present_stats_lock );
+
+    if (count > 0)
+        (*env)->SetLongArrayRegion( env, out, 0, (jsize)count, (const jlong *)tmp );
+    return (jint)count;
+}
 
 /* Both processes: one message, with at most one file descriptor. The descriptor stays the caller's. */
 int present_send( int socket, const struct present_message *msg, int fd )
@@ -114,9 +204,10 @@ struct swapchain
 
 struct frame
 {
-    int swapchain;  /* 0 for none */
-    int image;
-    int fence;      /* of its rendering, -1 for none or once the compositor has it */
+    int      swapchain;   /* 0 for none */
+    int      image;
+    int      fence;       /* of its rendering, -1 for none or once the compositor has it */
+    uint64_t present_id;  /* 0 when the application did not attach one */
 };
 
 /* The Vulkan surface of one window, as the host sees it. */
@@ -126,6 +217,7 @@ struct presenter
     LONG             ref;
     HWND             hwnd;
     int              socket;
+    int              wake_fd;     /* eventfd to wake presenter_thread when surface state changes */
     pthread_mutex_t  lock;
     ANativeWindow   *window;      /* surface of the client view, NULL while it has none */
     ASurfaceControl *layer;       /* our layer in it */
@@ -146,13 +238,25 @@ struct completion
 {
     struct presenter *presenter;
     ASurfaceControl  *layer;
-    struct frame      replaced;   /* the frame this transaction took off the layer */
+    struct frame      replaced;             /* the frame this transaction took off the layer */
+    int               presented_swapchain;  /* swapchain of the frame this transaction presented */
+    uint64_t          presented_id;         /* present_id of that frame, 0 if none */
 };
 
 static struct list presenters = LIST_INIT( presenters );
 static pthread_mutex_t presenters_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static const struct frame no_frame = { 0, -1, -1 };
+static const struct frame no_frame = { 0, -1, -1, 0 };
+
+static void presenter_wake( struct presenter *presenter )
+{
+    if (presenter->wake_fd >= 0)
+    {
+        uint64_t one = 1;
+        ssize_t ret = write( presenter->wake_fd, &one, sizeof(one) );
+        (void)ret;
+    }
+}
 
 static void release_swapchain( struct swapchain *swapchain )
 {
@@ -197,6 +301,7 @@ static void presenter_release( struct presenter *presenter )
     if (presenter->shown.fence >= 0) close( presenter->shown.fence );
     if (presenter->waiting.fence >= 0) close( presenter->waiting.fence );
     for (i = 0; i < presenter->held_count; i++) if (presenter->held[i].fence >= 0) close( presenter->held[i].fence );
+    if (presenter->wake_fd >= 0) close( presenter->wake_fd );
     close( presenter->socket );
     pthread_mutex_destroy( &presenter->lock );
     free( presenter );
@@ -215,6 +320,14 @@ static void send_release( struct presenter *presenter, struct frame *frame, int 
     *frame = no_frame;
 }
 
+/* Tells the Wine process that present_id completed. The fence stays the caller's. */
+static void send_present_complete( struct presenter *presenter, int swapchain, uint64_t present_id, int fence )
+{
+    struct present_message msg = { .type = PRESENT_COMPLETE, .swapchain = swapchain, .present_id = present_id };
+
+    if (swapchain && present_id) present_send( presenter->socket, &msg, fence );
+}
+
 static void submit_frame( struct presenter *presenter, struct frame *frame );
 
 /* Keeps a frame presented while there is no layer. Takes the frame's fence. */
@@ -222,6 +335,8 @@ static void hold_frame( struct presenter *presenter, struct frame *frame )
 {
     if (presenter->held_count == PRESENT_MAX_IMAGES)
     {
+        send_present_complete( presenter, presenter->held[0].swapchain, presenter->held[0].present_id,
+                               presenter->held[0].fence );
         send_release( presenter, &presenter->held[0], 0 );
         memmove( presenter->held, presenter->held + 1, --presenter->held_count * sizeof(*presenter->held) );
     }
@@ -233,6 +348,8 @@ static void hold_frame( struct presenter *presenter, struct frame *frame )
 static void release_held_frame( struct presenter *presenter )
 {
     if (!presenter->held_count) return;
+    send_present_complete( presenter, presenter->held[0].swapchain, presenter->held[0].present_id,
+                           presenter->held[0].fence );
     send_release( presenter, &presenter->held[0], 0 );
     memmove( presenter->held, presenter->held + 1, --presenter->held_count * sizeof(*presenter->held) );
 }
@@ -246,6 +363,12 @@ static void transaction_complete( void *context, ASurfaceTransactionStats *stats
     completion->replaced.fence = pASurfaceTransactionStats_getPreviousReleaseFenceFd( stats, completion->layer );
     send_release( presenter, &completion->replaced,
                   completion->replaced.fence >= 0 ? PRESENT_RELEASE_DISPLAY : 0 );
+    if (completion->presented_id)
+    {
+        int present_fence = pASurfaceTransactionStats_getPresentFenceFd( stats );
+        send_present_complete( presenter, completion->presented_swapchain, completion->presented_id, present_fence );
+        if (present_fence >= 0) close( present_fence );
+    }
 
     pthread_mutex_lock( &presenter->lock );
     /* a transaction on a layer that was replaced since says nothing about the one on the current layer */
@@ -278,6 +401,7 @@ static void submit_frame( struct presenter *presenter, struct frame *frame )
     if (!swapchain || frame->image < 0 || frame->image >= swapchain->count)
     {
         /* nothing to show; whoever sent it must not wait for it forever */
+        send_present_complete( presenter, frame->swapchain, frame->present_id, frame->fence );
         send_release( presenter, frame, 0 );
         return;
     }
@@ -288,12 +412,14 @@ static void submit_frame( struct presenter *presenter, struct frame *frame )
     }
     if (!(completion = malloc( sizeof(*completion) )))
     {
+        send_present_complete( presenter, frame->swapchain, frame->present_id, frame->fence );
         send_release( presenter, frame, 0 );
         return;
     }
     if (!(transaction = pASurfaceTransaction_create()))
     {
         free( completion );
+        send_present_complete( presenter, frame->swapchain, frame->present_id, frame->fence );
         send_release( presenter, frame, 0 );
         return;
     }
@@ -321,29 +447,35 @@ static void submit_frame( struct presenter *presenter, struct frame *frame )
     completion->presenter = presenter;
     completion->layer = presenter->layer;
     completion->replaced = presenter->shown;
+    completion->presented_swapchain = frame->swapchain;
+    completion->presented_id = frame->present_id;
     InterlockedIncrement( &presenter->ref );
     pASurfaceControl_acquire( presenter->layer );
     pASurfaceTransaction_setOnComplete( transaction, completion, transaction_complete );
 
     presenter->shown = *frame;
     presenter->shown.fence = -1;
+    presenter->shown.present_id = 0;
     presenter->in_flight = TRUE;
     *frame = no_frame;
 
     pASurfaceTransaction_apply( transaction );
     pASurfaceTransaction_delete( transaction );
+    present_notify_first_frame();
 }
 
 static void handle_frame( struct presenter *presenter, const struct present_message *msg, int fence )
 {
     struct swapchain *swapchain = find_swapchain( presenter, msg->swapchain );
-    struct frame frame = { msg->swapchain, msg->image, fence };
+    struct frame frame = { msg->swapchain, msg->image, fence, msg->present_id };
 
     if (!swapchain)
     {
         if (fence >= 0) close( fence );
         return;
     }
+
+    present_record_frame();
 
     /* Every frame, in order: the compositor queues them and the images run out, which paces the program. */
     if ((swapchain->flags & PRESENT_FIFO) || !presenter->in_flight)
@@ -354,8 +486,19 @@ static void handle_frame( struct presenter *presenter, const struct present_mess
 
     /* Newest frame only: one transaction per refresh is all the compositor can show. A frame that a
      * newer one overtakes while it waits here never leaves this process, so the program gets its
-     * image back at once and is not held to the refresh rate. */
-    if (presenter->waiting.swapchain) send_release( presenter, &presenter->waiting, 0 );
+     * image back at once and is not held to the refresh rate. In IMMEDIATE / unlimited mode, the
+     * overtaken frame also completes on its GPU render fence; in MAILBOX mode, its present_id rolls
+     * forward so waiters wake when the superseding frame scans out. */
+    if (presenter->waiting.swapchain)
+    {
+        struct swapchain *waiting_sc = find_swapchain( presenter, presenter->waiting.swapchain );
+        if ((waiting_sc && (waiting_sc->flags & PRESENT_IMMEDIATE)) || presenter->waiting.swapchain != frame.swapchain)
+            send_present_complete( presenter, presenter->waiting.swapchain, presenter->waiting.present_id,
+                                   presenter->waiting.fence );
+        else if (presenter->waiting.present_id > frame.present_id)
+            frame.present_id = presenter->waiting.present_id;
+        send_release( presenter, &presenter->waiting, 0 );
+    }
     presenter->waiting = frame;
 }
 
@@ -419,9 +562,20 @@ static void handle_destroy( struct presenter *presenter, const struct present_me
 static void *presenter_thread( void *arg )
 {
     struct presenter *presenter = arg;
-    struct pollfd pfd = { .fd = presenter->socket, .events = POLLIN };
+    struct pollfd pfds[2];
+    int nfds;
     struct present_message msg;
     int fd, ret = 0;
+
+    pfds[0].fd = presenter->socket;
+    pfds[0].events = POLLIN;
+    nfds = 1;
+    if (presenter->wake_fd >= 0)
+    {
+        pfds[1].fd = presenter->wake_fd;
+        pfds[1].events = POLLIN;
+        nfds = 2;
+    }
 
     for (;;)
     {
@@ -429,7 +583,7 @@ static void *presenter_thread( void *arg )
         ret = presenter->held_count ? HELD_FRAME_INTERVAL : -1;
         pthread_mutex_unlock( &presenter->lock );
 
-        if (!(ret = poll( &pfd, 1, ret )))
+        if (!(ret = poll( pfds, nfds, ret )))
         {
             pthread_mutex_lock( &presenter->lock );
             if (!presenter->layer) release_held_frame( presenter );
@@ -437,7 +591,15 @@ static void *presenter_thread( void *arg )
             continue;
         }
         if (ret < 0 && errno == EINTR) continue;
-        if (ret < 0 || present_recv( presenter->socket, &msg, &fd, FALSE ) != 1) break;
+        if (ret < 0) break;
+        if (nfds > 1 && (pfds[1].revents & POLLIN))
+        {
+            uint64_t val;
+            ssize_t r = read( presenter->wake_fd, &val, sizeof(val) );
+            (void)r;
+            if (!(pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+        }
+        if (present_recv( presenter->socket, &msg, &fd, FALSE ) != 1) break;
         ret = 0;
 
         pthread_mutex_lock( &presenter->lock );
@@ -514,6 +676,7 @@ void present_surface_changed( HWND hwnd, struct ANativeWindow *window )
         pthread_mutex_lock( &presenter->lock );
         if (presenter->window != window)
         {
+            int prev_held = presenter->held_count;
             remove_layer( presenter );
             /* no completion is owed for a layer that is gone */
             presenter->in_flight = FALSE;
@@ -521,6 +684,7 @@ void present_surface_changed( HWND hwnd, struct ANativeWindow *window )
             if (presenter->window) pANativeWindow_release( presenter->window );
             if ((presenter->window = window)) pANativeWindow_acquire( window );
             create_layer( presenter );
+            if (!prev_held && presenter->held_count) presenter_wake( presenter );
         }
         pthread_mutex_unlock( &presenter->lock );
     }
@@ -545,6 +709,7 @@ int present_connect( HWND hwnd, struct ANativeWindow *window )
     presenter->ref = 1;
     presenter->hwnd = hwnd;
     presenter->socket = fds[0];
+    presenter->wake_fd = eventfd( 0, EFD_NONBLOCK | EFD_CLOEXEC );
     presenter->shown = no_frame;
     presenter->waiting = no_frame;
     pthread_mutex_init( &presenter->lock, NULL );

@@ -85,6 +85,7 @@ DECL_FUNCPTR( ASurfaceTransaction_setBufferTransparency );
 DECL_FUNCPTR( ASurfaceTransaction_setVisibility );
 DECL_FUNCPTR( ASurfaceTransaction_setOnComplete );
 DECL_FUNCPTR( ASurfaceTransactionStats_getPreviousReleaseFenceFd );
+DECL_FUNCPTR( ASurfaceTransactionStats_getPresentFenceFd );
 /* API 31, NULL before that */
 extern void (*pASurfaceTransaction_setEnableBackPressure)( ASurfaceTransaction *transaction, ASurfaceControl *surface_control, bool enable );
 #endif
@@ -118,6 +119,7 @@ extern int ioctl_set_cursor( int id, int width, int height,
 extern int ioctl_present_connect( HWND hwnd );
 extern int ioctl_set_pointer_capture( BOOL capture );
 extern void device_call_gamepad_rumble( JNIEnv *env, int id, int low, int high, int duration_ms );
+extern void device_call_frame_presented( JNIEnv *env );
 
 /* host-side gamepad hub */
 extern void gamepad_host_init( ALooper *looper, JNIEnv *env );
@@ -146,6 +148,7 @@ enum present_message_type
     PRESENT_FRAME,    /* to the host: show an image; carries the fence of its rendering, if any */
     PRESENT_DESTROY,  /* to the host: the swapchain is gone */
     PRESENT_RELEASE,  /* from the host: the image is free; carries the fence to wait for, if any */
+    PRESENT_COMPLETE, /* from the host: present_id was presented; carries the display present fence, if any */
 };
 
 enum present_flags
@@ -153,20 +156,23 @@ enum present_flags
     PRESENT_OPAQUE          = 1,  /* the alpha channel means nothing */
     PRESENT_FIFO            = 2,  /* show every frame, in order */
     PRESENT_RELEASE_DISPLAY = 4,  /* PRESENT_RELEASE carries a compositor display retirement fence */
+    PRESENT_IMMEDIATE       = 8,  /* overtaken frames complete on GPU render fence, not display VSync */
 };
 
 struct present_message
 {
-    int type;
-    int swapchain;
-    int image;
-    int count;
-    int width;
-    int height;
-    int flags;
+    int      type;
+    int      swapchain;
+    int      image;
+    int      count;
+    int      width;
+    int      height;
+    int      flags;
+    uint64_t present_id;
 };
 
 /* host process side */
+extern void present_init( ALooper *looper, JNIEnv *env );
 extern int present_connect( HWND hwnd, struct ANativeWindow *window );
 extern void present_surface_changed( HWND hwnd, struct ANativeWindow *window );
 /* both sides: one message, with at most one file descriptor */
@@ -218,14 +224,36 @@ extern void update_keyboard_lock_state( WORD vkey, UINT state );
 /* JNI entry points */
 extern void looper_init( JNIEnv *env, jobject obj );
 extern void wine_init_jni( JNIEnv *env, jobject obj );
+extern jint present_drain_jni( JNIEnv *env, jobject obj, jlongArray out );
 extern void desktop_changed( JNIEnv *env, jobject obj, jint width, jint height );
 extern void config_changed( JNIEnv *env, jobject obj, jint dpi );
 extern void surface_changed( JNIEnv *env, jobject obj, jint win, jobject surface,
                              jboolean client );
+enum android_pointer_event_type
+{
+    ANDROID_POINTER_PROBE = 0,
+    ANDROID_POINTER_ABS_MOVE = 1,
+    ANDROID_POINTER_REL_MOVE = 2,
+    ANDROID_POINTER_BUTTON_DOWN = 3,
+    ANDROID_POINTER_BUTTON_UP = 4,
+    ANDROID_POINTER_WHEEL = 5,
+};
+
+enum android_pointer_button
+{
+    ANDROID_BUTTON_PRIMARY = 1,
+    ANDROID_BUTTON_SECONDARY = 2,
+    ANDROID_BUTTON_TERTIARY = 3,
+    ANDROID_BUTTON_BACK = 4,
+    ANDROID_BUTTON_FORWARD = 5,
+};
+
 extern jboolean motion_event( JNIEnv *env, jobject obj, jint win, jint action,
                               jint x, jint y, jint state, jint vscroll );
 extern jboolean relative_motion_event( JNIEnv *env, jobject obj, jint win, jint action,
                                        jint dx, jint dy, jint state, jint vscroll );
+extern jboolean pointer_event( JNIEnv *env, jobject obj, jint win, jint type,
+                               jint arg1, jint arg2 );
 extern jboolean keyboard_event( JNIEnv *env, jobject obj, jint win, jint action,
                                 jint keycode, jint state );
 extern jboolean gamepad_connect_jni( JNIEnv *env, jobject obj, jint id, jint vid, jint pid,

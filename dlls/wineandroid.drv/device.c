@@ -425,7 +425,11 @@ static void release_native_window( struct native_win_data *data )
 {
     unsigned int i;
 
-    if (data->parent) pANativeWindow_release( data->parent );
+    if (data->parent)
+    {
+        pANativeWindow_release( data->parent );
+        data->parent = NULL;
+    }
     for (i = 0; i < NB_CACHED_BUFFERS; i++)
     {
         if (data->buffers[i]) pAHardwareBuffer_release(data->buffers[i]);
@@ -457,7 +461,7 @@ static struct native_win_data *create_native_win_data( HWND hwnd, BOOL opengl )
     data->hwnd = hwnd;
     data->opengl = opengl;
     if (!opengl) data->api = NATIVE_WINDOW_API_CPU;
-    data->buffer_format = PF_BGRA_8888;
+    data->buffer_format = PF_RGBA_8888;
     data_map[idx] = data;
     for (i = 0; i < NB_CACHED_BUFFERS; i++) data->buffer_lru[i] = -1;
     return data;
@@ -471,7 +475,15 @@ void register_native_window( HWND hwnd, struct ANativeWindow *win, BOOL opengl )
     pthread_mutex_lock(&dispatch_ioctl_lock);
     data = get_native_win_data( hwnd, opengl );
 
-    if (!win) goto end;  /* do nothing and hold on to the window until we get a new surface */
+    if (!win)
+    {
+        if (opengl)
+        {
+            if (data) release_native_window( data );
+            present_surface_changed( hwnd, NULL );
+        }
+        goto end;  /* whole window: hold on to the window until we get a new surface */
+    }
 
     if (!data || data->parent == win)
     {
@@ -484,6 +496,7 @@ void register_native_window( HWND hwnd, struct ANativeWindow *win, BOOL opengl )
     data->parent = win;
     data->generation++;
     if (data->api) win->perform( win, NATIVE_WINDOW_API_CONNECT, data->api );
+    if (!opengl) win->perform( win, NATIVE_WINDOW_SET_USAGE, (int)AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN );
     win->perform( win, NATIVE_WINDOW_SET_BUFFERS_FORMAT, data->buffer_format );
     win->setSwapInterval( win, data->swap_interval );
     if (opengl) present_surface_changed( hwnd, win );
@@ -500,8 +513,10 @@ static jobject load_java_method( JNIEnv* env, jmethodID *method, const char *nam
 
         class = (*env)->GetObjectClass( env, java_object );
         *method = (*env)->GetMethodID( env, class, name, args );
+        (*env)->DeleteLocalRef( env, class );
         if (!*method)
         {
+            (*env)->ExceptionClear( env );
             LOG( FIXME, "method %s not found\n", name );
             return NULL;
         }
@@ -934,6 +949,15 @@ void device_call_gamepad_rumble( JNIEnv *env, int id, int low, int high, int dur
     (*env)->CallVoidMethod( env, object, method, id, low, high, duration_ms );
 }
 
+void device_call_frame_presented( JNIEnv *env )
+{
+    static jmethodID method;
+    jobject object;
+
+    if (!(object = load_java_method( env, &method, "framePresented", "()V" ))) return;
+    (*env)->CallVoidMethod( env, object, method );
+}
+
 typedef int (*ioctl_func)( JNIEnv* env, void *in, DWORD in_size, DWORD out_size, ULONG_PTR *ret_size, int *reply_fd );
 static const ioctl_func ioctl_funcs[] =
 {
@@ -1147,6 +1171,7 @@ void wine_init_jni( JNIEnv *env, jobject obj )
     }
     pALooper_acquire( looper );
     gamepad_host_init( looper, env );
+    present_init( looper, env );
 
     sockfd = socket( AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0 );
     if (sockfd < 0)
@@ -1474,7 +1499,7 @@ static int perform( ANativeWindow *window, int operation, ... )
                 ret = -EINVAL;
             }
 
-            if (b && (ret = pAHardwareBuffer_lock( b, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &buffer_ret->bits )))
+            if (b && (ret = pAHardwareBuffer_lock( b, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &buffer_ret->bits )))
             {
                 WARN( "AHardwareBuffer_lock %p failed %d %s\n", win->hwnd, ret, strerror(-ret) );
                 window->cancelBuffer( window, buffer, -1 );

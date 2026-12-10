@@ -257,8 +257,8 @@ void surface_changed( JNIEnv *env, jobject obj, jint win, jobject surface, jbool
     }
     else if (client)
     {
-        /* the view lost its surface: nothing for the window to redraw, the layer is the presenter's */
-        present_surface_changed( data.surface.hwnd, NULL );
+        /* the view lost its surface: drop the stale native window so new surfaces do not attach to it */
+        register_native_window( data.surface.hwnd, NULL, TRUE );
         return;
     }
     data.type = SURFACE_CHANGED;
@@ -440,6 +440,93 @@ jboolean relative_motion_event( JNIEnv *env, jobject obj, jint win, jint action,
 
 
 /***********************************************************************
+ *           pointer_event
+ *
+ * Stateless JNI callback for unified absolute move, relative move,
+ * explicit per-button down/up, and proportional wheel events.
+ * Mirrors winewayland.drv: never diffs a global button bitmask and never
+ * piggybacks MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE onto button/wheel events.
+ */
+jboolean pointer_event( JNIEnv *env, jobject obj, jint win, jint type, jint arg1, jint arg2 )
+{
+    union event_data data;
+
+    if (type == ANDROID_POINTER_PROBE) return JNI_TRUE;
+
+    memset( &data, 0, sizeof(data) );
+    data.type = MOTION_EVENT;
+    data.motion.hwnd = LongToHandle( win );
+    data.motion.input.type = INPUT_MOUSE;
+
+    switch (type)
+    {
+    case ANDROID_POINTER_ABS_MOVE:
+        data.motion.input.mi.dx = arg1;
+        data.motion.input.mi.dy = arg2;
+        data.motion.input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+        send_event( &data );
+        return JNI_TRUE;
+
+    case ANDROID_POINTER_REL_MOVE:
+        if (!arg1 && !arg2) return JNI_TRUE;
+        data.motion.input.mi.dx = arg1;
+        data.motion.input.mi.dy = arg2;
+        data.motion.input.mi.dwFlags = MOUSEEVENTF_MOVE;
+        send_event( &data );
+        return JNI_TRUE;
+
+    case ANDROID_POINTER_BUTTON_DOWN:
+    case ANDROID_POINTER_BUTTON_UP:
+    {
+        BOOL down = (type == ANDROID_POINTER_BUTTON_DOWN);
+        switch (arg1)
+        {
+        case ANDROID_BUTTON_PRIMARY:
+            data.motion.input.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+            break;
+        case ANDROID_BUTTON_SECONDARY:
+            data.motion.input.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+            break;
+        case ANDROID_BUTTON_TERTIARY:
+            data.motion.input.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+            break;
+        case ANDROID_BUTTON_BACK:
+            data.motion.input.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+            data.motion.input.mi.mouseData = XBUTTON1;
+            break;
+        case ANDROID_BUTTON_FORWARD:
+            data.motion.input.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+            data.motion.input.mi.mouseData = XBUTTON2;
+            break;
+        default:
+            return JNI_FALSE;
+        }
+        send_event( &data );
+        return JNI_TRUE;
+    }
+
+    case ANDROID_POINTER_WHEEL:
+        if (arg1)
+        {
+            data.motion.input.mi.dwFlags = MOUSEEVENTF_WHEEL;
+            data.motion.input.mi.mouseData = (DWORD)arg1;
+            send_event( &data );
+        }
+        if (arg2)
+        {
+            data.motion.input.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+            data.motion.input.mi.mouseData = (DWORD)arg2;
+            send_event( &data );
+        }
+        return JNI_TRUE;
+
+    default:
+        return JNI_FALSE;
+    }
+}
+
+
+/***********************************************************************
  *           init_event_queue
  */
 static void init_event_queue(void)
@@ -520,7 +607,8 @@ static int process_events( DWORD mask )
             if (event->data.motion.input.mi.dwFlags & (MOUSEEVENTF_LEFTDOWN|MOUSEEVENTF_RIGHTDOWN|
                                                        MOUSEEVENTF_MIDDLEDOWN|MOUSEEVENTF_XDOWN|
                                                        MOUSEEVENTF_LEFTUP|MOUSEEVENTF_RIGHTUP|
-                                                       MOUSEEVENTF_MIDDLEUP|MOUSEEVENTF_XUP))
+                                                       MOUSEEVENTF_MIDDLEUP|MOUSEEVENTF_XUP|
+                                                       MOUSEEVENTF_WHEEL|MOUSEEVENTF_HWHEEL))
             {
                 if (mask & QS_MOUSEBUTTON) break;
             }
@@ -681,6 +769,11 @@ static void android_surface_set_clip( struct window_surface *window_surface, con
     surface->clip_count = count;
 }
 
+static inline DWORD swap_rb( DWORD p )
+{
+    return (p & 0xff00ff00) | ((p >> 16) & 0xff) | ((p & 0xff) << 16);
+}
+
 /***********************************************************************
  *           android_surface_flush
  */
@@ -703,9 +796,22 @@ static BOOL android_surface_flush( struct window_surface *window_surface, const 
         UINT alpha_mask = window_surface->alpha_mask, alpha_bits = window_surface->alpha_bits;
         COLORREF color_key = window_surface->color_key;
         BYTE alpha = alpha_bits >> 24;
+        BOOL swap = buffer.format == PF_RGBA_8888 || buffer.format == PF_RGBX_8888;
         DWORD *src, *dst;
-        int x, y, width;
+        int x, y, width, max_x;
         RECT locked;
+
+        if (!swap && buffer.format != PF_BGRA_8888)
+        {
+            static BOOL warned;
+            if (!warned)
+            {
+                WARN( "unexpected buffer format %d, skipping copy\n", buffer.format );
+                warned = TRUE;
+            }
+            surface->window->perform( surface->window, NATIVE_WINDOW_UNLOCK_AND_POST );
+            return TRUE;
+        }
 
         locked.left   = rc.left;
         locked.top    = rc.top;
@@ -716,20 +822,36 @@ static BOOL android_surface_flush( struct window_surface *window_surface, const 
         src = (DWORD *)color_bits + (locked.top - rect->top) * color_info->bmiHeader.biWidth +
               (locked.left - rect->left);
         dst = (DWORD *)buffer.bits + locked.top * buffer.stride + locked.left;
-        width = min( locked.right - locked.left, buffer.stride );
+        max_x = min( locked.right, min( buffer.width, buffer.stride ) );
+        width = max_x > locked.left ? max_x - locked.left : 0;
 
         for (y = locked.top; y < min( buffer.height, locked.bottom ); y++)
         {
             if (alpha_mask)
-                memcpy( dst, src, width * sizeof(*dst) );
+            {
+                if (swap)
+                    for (x = 0; x < width; x++) dst[x] = swap_rb( src[x] );
+                else
+                    memcpy( dst, src, width * sizeof(*dst) );
+            }
             else if (alpha == 255)
-                for (x = 0; x < width; x++) dst[x] = src[x] | 0xff000000;
+            {
+                if (swap)
+                    for (x = 0; x < width; x++) dst[x] = swap_rb( src[x] | 0xff000000 );
+                else
+                    for (x = 0; x < width; x++) dst[x] = src[x] | 0xff000000;
+            }
             else
+            {
                 for (x = 0; x < width; x++)
-                    dst[x] = ((alpha << 24) |
-                              (((BYTE)(src[x] >> 16) * alpha / 255) << 16) |
-                              (((BYTE)(src[x] >> 8) * alpha / 255) <<  8) |
-                              (((BYTE)src[x] * alpha / 255)));
+                {
+                    DWORD v = ((alpha << 24) |
+                               (((BYTE)(src[x] >> 16) * alpha / 255) << 16) |
+                               (((BYTE)(src[x] >> 8) * alpha / 255) <<  8) |
+                               (((BYTE)src[x] * alpha / 255)));
+                    dst[x] = swap ? swap_rb( v ) : v;
+                }
+            }
 
             if (color_key != CLR_INVALID)
                 for (x = 0; x < width; x++) if ((src[x] & 0xffffff) == color_key) dst[x] = 0;

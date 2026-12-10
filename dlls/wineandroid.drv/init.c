@@ -45,7 +45,7 @@
 /* Java peer of the device side. The Amphora SDK provides it (it is not an
  * Activity there); build with -DWINE_JAVA_CLASS=... for another host. */
 #ifndef WINE_JAVA_CLASS
-#define WINE_JAVA_CLASS "app/amphora/sdk/internal/driver/WineDriver"
+#define WINE_JAVA_CLASS "build/amphora/sdk/internal/driver/WineDriver"
 #endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(android);
@@ -347,6 +347,12 @@ static const JNINativeMethod methods[] =
     { "wine_init", "()V", wine_init_jni }
 };
 
+static const JNINativeMethod optional_methods[] =
+{
+    { "wine_drain_presents", "([J)I", present_drain_jni },
+    { "wine_pointer_event", "(IIII)Z", pointer_event },
+};
+
 #define DECL_FUNCPTR(f) typeof(f) * p##f = NULL
 #define LOAD_FUNCPTR(lib, func) do { \
     if ((p##func = dlsym( lib, #func )) == NULL) \
@@ -387,6 +393,7 @@ DECL_FUNCPTR( ASurfaceTransaction_setBufferTransparency );
 DECL_FUNCPTR( ASurfaceTransaction_setVisibility );
 DECL_FUNCPTR( ASurfaceTransaction_setOnComplete );
 DECL_FUNCPTR( ASurfaceTransactionStats_getPreviousReleaseFenceFd );
+DECL_FUNCPTR( ASurfaceTransactionStats_getPresentFenceFd );
 void (*pASurfaceTransaction_setEnableBackPressure)( ASurfaceTransaction *transaction, ASurfaceControl *surface_control, bool enable );
 
 static void load_android_libs( BOOL host )
@@ -452,6 +459,7 @@ static void load_android_libs( BOOL host )
         LOAD_FUNCPTR( libandroid, ASurfaceTransaction_setVisibility );
         LOAD_FUNCPTR( libandroid, ASurfaceTransaction_setOnComplete );
         LOAD_FUNCPTR( libandroid, ASurfaceTransactionStats_getPreviousReleaseFenceFd );
+        LOAD_FUNCPTR( libandroid, ASurfaceTransactionStats_getPresentFenceFd );
         pASurfaceTransaction_setEnableBackPressure = dlsym( libandroid, "ASurfaceTransaction_setEnableBackPressure" );
     }
 }
@@ -484,6 +492,11 @@ jint JNI_OnLoad( JavaVM *vm, void *reserved )
     if ((*vm)->AttachCurrentThread( vm, &env, NULL ) != JNI_OK) return JNI_ERR;
     if (!(class = (*env)->FindClass( env, WINE_JAVA_CLASS ))) return JNI_ERR;
     (*env)->RegisterNatives( env, class, methods, ARRAY_SIZE( methods ));
+    for (unsigned int i = 0; i < ARRAY_SIZE( optional_methods ); i++)
+    {
+        if ((*env)->RegisterNatives( env, class, &optional_methods[i], 1 ) < 0)
+            (*env)->ExceptionClear( env );
+    }
     (*env)->DeleteLocalRef( env, class );
     return JNI_VERSION_1_6;
 }
