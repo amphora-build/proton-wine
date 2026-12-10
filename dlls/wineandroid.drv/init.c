@@ -385,6 +385,7 @@ static const struct user_driver_funcs android_drv_funcs =
     .pCreateWindow = ANDROID_CreateWindow,
     .pSetDesktopWindow = ANDROID_SetDesktopWindow,
     .pDesktopWindowProc = ANDROID_DesktopWindowProc,
+    .pClipboardWindowProc = ANDROID_ClipboardWindowProc,
     .pDestroyWindow = ANDROID_DestroyWindow,
     .pProcessEvents = ANDROID_ProcessEvents,
     .pSetCapture = ANDROID_SetCapture,
@@ -417,6 +418,7 @@ static const JNINativeMethod optional_methods[] =
 {
     { "wine_drain_presents", "([J)I", present_drain_jni },
     { "wine_pointer_event", "(IIII)Z", pointer_event },
+    { "wine_clipboard_changed", "(Ljava/lang/String;)V", clipboard_changed_jni },
 };
 
 #define DECL_FUNCPTR(f) typeof(f) * p##f = NULL

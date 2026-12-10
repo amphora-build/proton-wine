@@ -118,6 +118,8 @@ extern int ioctl_set_cursor( int id, int width, int height,
                              int hotspotx, int hotspoty, const unsigned int *bits );
 extern int ioctl_present_connect( HWND hwnd );
 extern int ioctl_set_pointer_capture( BOOL capture );
+extern int ioctl_set_clipboard( const WCHAR *text, size_t bytes );
+extern int ioctl_get_clipboard( WCHAR **out_text, size_t *out_bytes, uint64_t *out_seq );
 extern void device_call_gamepad_rumble( JNIEnv *env, int id, int low, int high, int duration_ms );
 extern void device_call_frame_presented( JNIEnv *env );
 
@@ -196,6 +198,7 @@ extern void ANDROID_SetDesktopWindow( HWND hwnd );
 extern void ANDROID_DestroyWindow( HWND hwnd );
 extern BOOL ANDROID_ProcessEvents( DWORD mask );
 extern LRESULT ANDROID_DesktopWindowProc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp );
+extern LRESULT ANDROID_ClipboardWindowProc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp );
 extern void ANDROID_SetParent( HWND hwnd, HWND parent, HWND old_parent );
 extern void ANDROID_SetCapture( HWND hwnd, UINT flags );
 extern UINT ANDROID_ShowWindow( HWND hwnd, INT cmd, RECT *rect, UINT swp );
@@ -227,6 +230,7 @@ extern void wine_init_jni( JNIEnv *env, jobject obj );
 extern jint present_drain_jni( JNIEnv *env, jobject obj, jlongArray out );
 extern void desktop_changed( JNIEnv *env, jobject obj, jint width, jint height );
 extern void config_changed( JNIEnv *env, jobject obj, jint dpi );
+extern void clipboard_changed_jni( JNIEnv *env, jobject obj, jstring text );
 extern void surface_changed( JNIEnv *env, jobject obj, jint win, jobject surface,
                              jboolean client );
 enum android_pointer_event_type
@@ -270,6 +274,7 @@ enum event_type
     SURFACE_CHANGED,
     MOTION_EVENT,
     KEYBOARD_EVENT,
+    CLIPBOARD_CHANGED,
 };
 
 union event_data

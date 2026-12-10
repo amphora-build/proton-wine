@@ -33,9 +33,14 @@
 #include <stdlib.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/uio.h>
 #include <unistd.h>
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001u
+#endif
 
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
@@ -113,6 +118,8 @@ enum android_ioctl
     IOCTL_PRESENT_CONNECT,
     IOCTL_GAMEPAD_CONNECT,
     IOCTL_SET_POINTER_CAPTURE,
+    IOCTL_SET_CLIPBOARD,
+    IOCTL_GET_CLIPBOARD,
     NB_IOCTLS
 };
 
@@ -283,6 +290,86 @@ struct ioctl_android_set_pointer_capture
     struct ioctl_header hdr;
     BOOL                capture;
 };
+
+#define CLIPBOARD_MAX_BYTES (1024u * 1024u)
+
+struct ioctl_android_clipboard
+{
+    struct ioctl_header hdr;
+    uint64_t            seq;
+    uint32_t            size;
+};
+
+static int current_ioctl_in_fd = -1;
+static pthread_mutex_t host_clipboard_mutex = PTHREAD_MUTEX_INITIALIZER;
+static WCHAR *host_clipboard_buf = NULL;
+static size_t host_clipboard_bytes = 0;
+static uint64_t host_clipboard_seq = 0;
+
+static int create_clipboard_memfd( const void *data, size_t size )
+{
+    int fd;
+    const char *p = data;
+    size_t left = size;
+
+    if (!size) return -1;
+    fd = (int)syscall( SYS_memfd_create, "wine-clipboard", MFD_CLOEXEC );
+    if (fd < 0) return -1;
+
+    while (left > 0)
+    {
+        ssize_t n = write( fd, p, left );
+        if (n < 0)
+        {
+            if (errno == EINTR) continue;
+            close( fd );
+            return -1;
+        }
+        p += n;
+        left -= (size_t)n;
+    }
+    if (lseek( fd, 0, SEEK_SET ) < 0)
+    {
+        close( fd );
+        return -1;
+    }
+    return fd;
+}
+
+static int read_clipboard_memfd( int fd, size_t size, WCHAR **out_buf )
+{
+    WCHAR *buf;
+    char *p;
+    size_t left = size;
+
+    *out_buf = NULL;
+    if (!size) return 0;
+    if (fd < 0 || size > CLIPBOARD_MAX_BYTES || (size & 1)) return -EINVAL;
+    if (lseek( fd, 0, SEEK_SET ) < 0) return -errno;
+    if (!(buf = malloc( size + sizeof(WCHAR) ))) return -ENOMEM;
+
+    p = (char *)buf;
+    while (left > 0)
+    {
+        ssize_t n = read( fd, p, left );
+        if (n < 0)
+        {
+            if (errno == EINTR) continue;
+            free( buf );
+            return -errno;
+        }
+        if (n == 0)
+        {
+            free( buf );
+            return -EIO;
+        }
+        p += n;
+        left -= (size_t)n;
+    }
+    buf[size / sizeof(WCHAR)] = 0;
+    *out_buf = buf;
+    return 0;
+}
 
 static int pointer_capture_client_fd = -1;
 
@@ -957,6 +1044,137 @@ static int setPointerCapture_ioctl( JNIEnv* env, void *data, DWORD in_size, DWOR
     return 0;
 }
 
+void clipboard_changed_jni( JNIEnv *env, jobject obj, jstring jtext )
+{
+    WCHAR *buf = NULL, *old_buf = NULL;
+    size_t bytes = 0;
+    BOOL changed = FALSE;
+
+    if (jtext)
+    {
+        jsize len = (*env)->GetStringLength( env, jtext );
+        if (len > (jsize)(CLIPBOARD_MAX_BYTES / sizeof(WCHAR)))
+            len = (jsize)(CLIPBOARD_MAX_BYTES / sizeof(WCHAR));
+        if (len > 0)
+        {
+            const jchar *chars = (*env)->GetStringChars( env, jtext, NULL );
+            if (!chars)
+            {
+                if ((*env)->ExceptionCheck( env )) (*env)->ExceptionClear( env );
+                return;
+            }
+            bytes = (size_t)len * sizeof(WCHAR);
+            buf = malloc( bytes );
+            if (buf) memcpy( buf, chars, bytes );
+            (*env)->ReleaseStringChars( env, jtext, chars );
+            if (!buf) return;
+        }
+    }
+
+    pthread_mutex_lock( &host_clipboard_mutex );
+    if (bytes != host_clipboard_bytes || (bytes && memcmp( buf, host_clipboard_buf, bytes )))
+    {
+        old_buf = host_clipboard_buf;
+        host_clipboard_buf = buf;
+        host_clipboard_bytes = bytes;
+        host_clipboard_seq++;
+        buf = NULL;
+        changed = TRUE;
+    }
+    pthread_mutex_unlock( &host_clipboard_mutex );
+
+    free( old_buf );
+    free( buf );
+
+    if (changed)
+    {
+        union event_data event;
+        memset( &event, 0, sizeof(event) );
+        event.type = CLIPBOARD_CHANGED;
+        send_event( &event );
+    }
+}
+
+static void notify_set_clipboard( JNIEnv *env, const WCHAR *text, size_t chars )
+{
+    static jmethodID method;
+    static const jchar empty[1] = { 0 };
+    jobject object;
+    jstring jtext;
+
+    if (!(object = load_java_method( env, &method, "setClipboardText", "(Ljava/lang/String;)V" ))) return;
+    jtext = (*env)->NewString( env, chars ? (const jchar *)text : empty, (jsize)chars );
+    if (!jtext)
+    {
+        if ((*env)->ExceptionCheck( env )) (*env)->ExceptionClear( env );
+        return;
+    }
+    (*env)->CallVoidMethod( env, object, method, jtext );
+    (*env)->DeleteLocalRef( env, jtext );
+    if ((*env)->ExceptionCheck( env )) (*env)->ExceptionClear( env );
+}
+
+static int setClipboard_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_size, ULONG_PTR *ret_size, int *reply_fd )
+{
+    struct ioctl_android_clipboard *res = data;
+    WCHAR *buf = NULL, *cache_copy = NULL, *old_buf = NULL;
+    size_t chars = 0, cache_bytes = 0;
+    int ret;
+
+    if (in_size < sizeof(*res)) return -EINVAL;
+    if (res->size > CLIPBOARD_MAX_BYTES || (res->size & 1)) return -EINVAL;
+
+    if (res->size > 0)
+    {
+        ret = read_clipboard_memfd( current_ioctl_in_fd, res->size, &buf );
+        if (ret) return ret;
+        chars = res->size / sizeof(WCHAR);
+        while (chars > 0 && !buf[chars - 1]) chars--;
+        cache_bytes = chars * sizeof(WCHAR);
+        if (cache_bytes > 0 && !(cache_copy = malloc( cache_bytes )))
+        {
+            free( buf );
+            return -ENOMEM;
+        }
+        if (cache_copy) memcpy( cache_copy, buf, cache_bytes );
+    }
+
+    pthread_mutex_lock( &host_clipboard_mutex );
+    old_buf = host_clipboard_buf;
+    host_clipboard_buf = cache_copy;
+    host_clipboard_bytes = cache_bytes;
+    host_clipboard_seq++;
+    pthread_mutex_unlock( &host_clipboard_mutex );
+    free( old_buf );
+
+    notify_set_clipboard( env, buf, chars );
+    free( buf );
+    return 0;
+}
+
+static int getClipboard_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_size, ULONG_PTR *ret_size, int *reply_fd )
+{
+    struct ioctl_android_clipboard *res = data;
+    int fd = -1;
+    uint64_t seq;
+    size_t bytes;
+
+    if (in_size < sizeof(*res) || out_size < sizeof(*res)) return -EINVAL;
+
+    pthread_mutex_lock( &host_clipboard_mutex );
+    seq = host_clipboard_seq;
+    bytes = host_clipboard_bytes;
+    if (bytes > 0) fd = create_clipboard_memfd( host_clipboard_buf, bytes );
+    pthread_mutex_unlock( &host_clipboard_mutex );
+
+    if (bytes > 0 && fd < 0) return -ENOMEM;
+    res->seq = seq;
+    res->size = (uint32_t)bytes;
+    *ret_size = sizeof(*res);
+    *reply_fd = fd;
+    return 0;
+}
+
 void device_call_gamepad_rumble( JNIEnv *env, int id, int low, int high, int duration_ms )
 {
     static jmethodID method;
@@ -996,6 +1214,8 @@ static const ioctl_func ioctl_funcs[] =
     presentConnect_ioctl,       /* IOCTL_PRESENT_CONNECT */
     gamepadConnect_ioctl,       /* IOCTL_GAMEPAD_CONNECT */
     setPointerCapture_ioctl,    /* IOCTL_SET_POINTER_CAPTURE */
+    setClipboard_ioctl,         /* IOCTL_SET_CLIPBOARD */
+    getClipboard_ioctl,         /* IOCTL_GET_CLIPBOARD */
 };
 
 static ALooper *looper;
@@ -1008,15 +1228,15 @@ static JNIEnv *looper_env; /* JNIEnv for the main thread looper. Must only be us
  */
 static int handle_ioctl_message( JNIEnv *env, int fd )
 {
-    char stack_buf[1024], control[CMSG_SPACE(sizeof(int))];
+    char stack_buf[1024], control[CMSG_SPACE(sizeof(int))], recv_control[CMSG_SPACE(sizeof(int))];
     char *buffer = stack_buf, *heap_buf = NULL;
     size_t buf_size = sizeof(stack_buf);
-    int code = 0, status = -EINVAL, reply_fd = -1;
+    int code = 0, status = -EINVAL, reply_fd = -1, in_fd = -1;
     ULONG_PTR reply_size = 0;
     ssize_t peek_ret, ret;
     struct iovec iov[2];
     struct iovec reply_iov[2];
-    struct msghdr msg = { NULL, 0, iov, 2, NULL, 0, 0 };
+    struct msghdr msg = { NULL, 0, iov, 2, recv_control, sizeof(recv_control), 0 };
     struct msghdr reply = { NULL, 0, reply_iov, 2, NULL, 0, 0 };
     struct cmsghdr *cmsg;
     const size_t max_payload = offsetof( struct ioctl_android_set_cursor, bits[256 * 256] );
@@ -1049,7 +1269,7 @@ static int handle_ioctl_message( JNIEnv *env, int fd )
     iov[1].iov_base = buffer;
     iov[1].iov_len = buf_size;
 
-    ret = recvmsg( fd, &msg, MSG_DONTWAIT );
+    ret = recvmsg( fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC );
     if (ret < 0)
     {
         free( heap_buf );
@@ -1058,8 +1278,17 @@ static int handle_ioctl_message( JNIEnv *env, int fd )
         return 1;
     }
 
+    for (cmsg = CMSG_FIRSTHDR( &msg ); cmsg; cmsg = CMSG_NXTHDR( &msg, cmsg ))
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
+            cmsg->cmsg_len >= CMSG_LEN(sizeof(int)))
+        {
+            memcpy( &in_fd, CMSG_DATA(cmsg), sizeof(int) );
+            break;
+        }
+
     if (!ret || (size_t)ret < sizeof(code))
     {
+        if (in_fd != -1) close( in_fd );
         free( heap_buf );
         return 1;
     }
@@ -1075,7 +1304,9 @@ static int handle_ioctl_message( JNIEnv *env, int fd )
         if (ret >= sizeof(struct ioctl_header))
         {
             pthread_mutex_lock( &dispatch_ioctl_lock );
+            current_ioctl_in_fd = in_fd;
             status = ioctl_funcs[code]( env, buffer, ret, buf_size, &reply_size, &reply_fd );
+            current_ioctl_in_fd = -1;
             if ((*env)->ExceptionCheck( env )) (*env)->ExceptionClear( env );
             if (IOCTL_CREATE_DESKTOP_VIEW == code) /* special case: desktop client */
                 desktop_client_fd = fd;
@@ -1092,6 +1323,7 @@ static int handle_ioctl_message( JNIEnv *env, int fd )
         LOG( FIXME, "ioctl %x not supported\n", code );
         status = -ENOTSUP;
     }
+    if (in_fd != -1) close( in_fd );
 
     reply_iov[0].iov_base = &status;
     reply_iov[0].iov_len = sizeof(status);
@@ -1221,13 +1453,15 @@ void wine_init_jni( JNIEnv *env, jobject obj )
 /* Client-side ioctl support */
 
 
-static int android_ioctl( enum android_ioctl code, void *in, DWORD in_size, void *out, DWORD *out_size, int *recv_fd )
+static int android_ioctl_fd( enum android_ioctl code, void *in, DWORD in_size, int send_fd,
+                             void *out, DWORD *out_size, int *recv_fd )
 {
     static int device_fd = -1;
     static pthread_mutex_t device_mutex = PTHREAD_MUTEX_INITIALIZER;
     int status, err = -ENOENT;
     ssize_t ret;
     char control[CMSG_SPACE(sizeof(int))];
+    char send_control[CMSG_SPACE(sizeof(int))];
     struct iovec iov[2] = { { &status, sizeof(status) }, { out, out_size ? *out_size : 0 } };
     struct msghdr msg = { NULL, 0, iov, (out && out_size) ? 2 : 1,
                           recv_fd ? control : NULL, recv_fd ? sizeof(control) : 0, 0 };
@@ -1255,6 +1489,18 @@ static int android_ioctl( enum android_ioctl code, void *in, DWORD in_size, void
     {
         struct iovec out_iov[2] = { { &code, sizeof(code) }, { in, in_size } };
         struct msghdr out_msg = { NULL, 0, out_iov, 2, NULL, 0, 0 };
+
+        if (send_fd >= 0)
+        {
+            out_msg.msg_control = send_control;
+            out_msg.msg_controllen = sizeof(send_control);
+            cmsg = CMSG_FIRSTHDR( &out_msg );
+            cmsg->cmsg_level = SOL_SOCKET;
+            cmsg->cmsg_type = SCM_RIGHTS;
+            cmsg->cmsg_len = CMSG_LEN( sizeof(send_fd) );
+            memcpy( CMSG_DATA(cmsg), &send_fd, sizeof(send_fd) );
+            out_msg.msg_controllen = cmsg->cmsg_len;
+        }
 
         do ret = sendmsg( device_fd, &out_msg, MSG_NOSIGNAL );
         while (ret < 0 && errno == EINTR);
@@ -1295,6 +1541,11 @@ disconnected:
 done:
     pthread_mutex_unlock( &device_mutex );
     return err;
+}
+
+static int android_ioctl( enum android_ioctl code, void *in, DWORD in_size, void *out, DWORD *out_size, int *recv_fd )
+{
+    return android_ioctl_fd( code, in, in_size, -1, out, out_size, recv_fd );
 }
 
 static void win_incRef( struct android_native_base_t *base )
@@ -1743,6 +1994,53 @@ int ioctl_set_pointer_capture( BOOL capture )
     req.hdr.opengl = FALSE;
     req.capture = capture;
     return android_ioctl( IOCTL_SET_POINTER_CAPTURE, &req, sizeof(req), NULL, NULL, NULL );
+}
+
+int ioctl_set_clipboard( const WCHAR *text, size_t bytes )
+{
+    struct ioctl_android_clipboard req;
+    int fd = -1, ret;
+
+    if (bytes > CLIPBOARD_MAX_BYTES) bytes = CLIPBOARD_MAX_BYTES;
+    bytes &= ~(size_t)1;
+
+    memset( &req, 0, sizeof(req) );
+    req.size = (uint32_t)bytes;
+    if (bytes > 0)
+    {
+        fd = create_clipboard_memfd( text, bytes );
+        if (fd < 0) return -ENOMEM;
+    }
+    ret = android_ioctl_fd( IOCTL_SET_CLIPBOARD, &req, sizeof(req), fd, NULL, NULL, NULL );
+    if (fd >= 0) close( fd );
+    return ret;
+}
+
+int ioctl_get_clipboard( WCHAR **out_text, size_t *out_bytes, uint64_t *out_seq )
+{
+    struct ioctl_android_clipboard req;
+    DWORD size = sizeof(req);
+    int fd = -1, ret;
+
+    *out_text = NULL;
+    *out_bytes = 0;
+    *out_seq = 0;
+
+    memset( &req, 0, sizeof(req) );
+    ret = android_ioctl_fd( IOCTL_GET_CLIPBOARD, &req, sizeof(req), -1, &req, &size, &fd );
+    if (ret || size < sizeof(req))
+    {
+        if (fd >= 0) close( fd );
+        return ret ? ret : -EIO;
+    }
+    *out_seq = req.seq;
+    if (req.size > 0)
+    {
+        ret = read_clipboard_memfd( fd, req.size, out_text );
+        if (!ret) *out_bytes = req.size;
+    }
+    if (fd >= 0) close( fd );
+    return ret;
 }
 
 void ANDROID_SetDesktopWindow( HWND hwnd )

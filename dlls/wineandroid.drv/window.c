@@ -584,6 +584,8 @@ static int check_fd_events( int fd, int events )
     return pfd.revents;
 }
 
+static void android_clipboard_notify_host_change( void );
+
 /***********************************************************************
  *           process_events
  */
@@ -602,6 +604,7 @@ static int process_events( DWORD mask )
         switch (event->data.type)
         {
         case SURFACE_CHANGED:
+        case CLIPBOARD_CHANGED:
             break;  /* always process it to unblock other threads */
         case MOTION_EVENT:
             if (event->data.motion.input.mi.dwFlags & (MOUSEEVENTF_LEFTDOWN|MOUSEEVENTF_RIGHTDOWN|
@@ -680,6 +683,11 @@ static int process_events( DWORD mask )
                       event->data.kbd.input.ki.wScan );
             update_keyboard_lock_state( event->data.kbd.input.ki.wVk, event->data.kbd.lock_state );
             NtUserSendHardwareInput( 0, 0, &event->data.kbd.input, 0 );
+            break;
+
+        case CLIPBOARD_CHANGED:
+            TRACE( "CLIPBOARD_CHANGED\n" );
+            android_clipboard_notify_host_change();
             break;
 
         default:
@@ -1508,6 +1516,146 @@ BOOL has_client_surface( HWND hwnd )
     release_win_data( data );
 
     return ret;
+}
+
+static pthread_mutex_t clipboard_hwnd_mutex = PTHREAD_MUTEX_INITIALIZER;
+static HWND clipboard_hwnd;
+static uint64_t clipboard_last_seq;
+
+static void android_clipboard_notify_host_change( void )
+{
+    HWND hwnd;
+
+    pthread_mutex_lock( &clipboard_hwnd_mutex );
+    hwnd = clipboard_hwnd;
+    pthread_mutex_unlock( &clipboard_hwnd_mutex );
+    if (hwnd) NtUserPostMessage( hwnd, WM_USER, 0, 0 );
+}
+
+static void clipboard_import_from_host( HWND hwnd )
+{
+    WCHAR *src = NULL, *dst = NULL;
+    size_t src_bytes = 0, src_chars, dst_chars = 0, i;
+    uint64_t seq = 0;
+
+    if (ioctl_get_clipboard( &src, &src_bytes, &seq )) return;
+    if (seq == clipboard_last_seq)
+    {
+        free( src );
+        return;
+    }
+
+    src_chars = src_bytes / sizeof(WCHAR);
+    while (src_chars > 0 && !src[src_chars - 1]) src_chars--;
+
+    if (src_chars > 0)
+    {
+        for (i = 0; i < src_chars; i++)
+        {
+            if (src[i] == '\n' && (i == 0 || src[i - 1] != '\r')) dst_chars += 2;
+            else dst_chars++;
+        }
+        if ((dst = malloc( (dst_chars + 1) * sizeof(WCHAR) )))
+        {
+            size_t out = 0;
+            for (i = 0; i < src_chars; i++)
+            {
+                if (src[i] == '\n' && (i == 0 || src[i - 1] != '\r')) dst[out++] = '\r';
+                dst[out++] = src[i];
+            }
+            dst[out] = 0;
+        }
+    }
+
+    if (NtUserOpenClipboard( hwnd, 0 ))
+    {
+        clipboard_last_seq = seq;
+        NtUserEmptyClipboard();
+        if (dst)
+        {
+            struct set_clipboard_params params = { .data = dst, .size = (dst_chars + 1) * sizeof(WCHAR) };
+            NtUserSetClipboardData( CF_UNICODETEXT, 0, &params );
+        }
+        NtUserCloseClipboard();
+    }
+
+    free( dst );
+    free( src );
+}
+
+static void clipboard_export_to_host( HWND hwnd )
+{
+    struct get_clipboard_params params = { .data_only = TRUE, .size = 1024 };
+    WCHAR *src = NULL, *dst = NULL;
+    size_t src_chars, out = 0, i;
+
+    if (!NtUserOpenClipboard( hwnd, 0 )) return;
+
+    for (;;)
+    {
+        if (!(params.data = malloc( params.size ))) break;
+        if (NtUserGetClipboardData( CF_UNICODETEXT, &params ))
+        {
+            src = params.data;
+            break;
+        }
+        if (!params.data_size || params.data_size > 1024u * 1024u)
+        {
+            free( params.data );
+            break;
+        }
+        free( params.data );
+        params.size = params.data_size;
+        params.data_size = 0;
+    }
+    NtUserCloseClipboard();
+
+    if (!src) return;
+    src_chars = params.size / sizeof(WCHAR);
+    while (src_chars > 0 && !src[src_chars - 1]) src_chars--;
+
+    if (src_chars > 0 && (dst = malloc( src_chars * sizeof(WCHAR) )))
+    {
+        for (i = 0; i < src_chars; i++)
+        {
+            if (src[i] == '\r' && i + 1 < src_chars && src[i + 1] == '\n') continue;
+            dst[out++] = src[i];
+        }
+        ioctl_set_clipboard( dst, out * sizeof(WCHAR) );
+        free( dst );
+    }
+    else if (src_chars == 0)
+    {
+        ioctl_set_clipboard( NULL, 0 );
+    }
+    free( src );
+}
+
+LRESULT ANDROID_ClipboardWindowProc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    switch (msg)
+    {
+    case WM_NCCREATE:
+        pthread_mutex_lock( &clipboard_hwnd_mutex );
+        clipboard_hwnd = hwnd;
+        pthread_mutex_unlock( &clipboard_hwnd_mutex );
+        NtUserAddClipboardFormatListener( hwnd );
+        NtUserPostMessage( hwnd, WM_USER, 0, 0 );
+        return TRUE;
+    case WM_USER:
+        clipboard_import_from_host( hwnd );
+        return 0;
+    case WM_CLIPBOARDUPDATE:
+        if (NtUserGetClipboardOwner() == hwnd) break;
+        clipboard_export_to_host( hwnd );
+        break;
+    case WM_DESTROY:
+        pthread_mutex_lock( &clipboard_hwnd_mutex );
+        if (clipboard_hwnd == hwnd) clipboard_hwnd = 0;
+        pthread_mutex_unlock( &clipboard_hwnd_mutex );
+        break;
+    }
+    return NtUserMessageCall( hwnd, msg, wp, lp, NULL, NtUserDefWindowProc, FALSE );
 }
 
 /***********************************************************************
