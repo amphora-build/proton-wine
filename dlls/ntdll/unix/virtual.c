@@ -79,7 +79,11 @@
 #undef host_page_size
 #endif
 
-#if defined(HAVE_LINUX_USERFAULTFD_H) && defined(HAVE_LINUX_FS_H)
+/* Android: arm64 GKI kernels before 6.10 lack uffd-wp (and WP_ASYNC/PAGEMAP_SCAN
+ * need 6.7+); on newer kernels the untrusted_app SELinux ioctl allowlist for
+ * userfaultfd/pagemap is unverified, and a PAGEMAP_SCAN failure would silently
+ * report no dirty pages. Use software write watches. */
+#if defined(HAVE_LINUX_USERFAULTFD_H) && defined(HAVE_LINUX_FS_H) && !defined(__ANDROID__)
 # include <linux/userfaultfd.h>
 # include <linux/fs.h>
 #include "uffd_tmp_defs.h"
@@ -2022,6 +2026,40 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image 
 }
 
 
+#ifdef __ANDROID__
+/***********************************************************************
+ *           remap_anon_exec
+ *
+ * SELinux does not let an Android app make a written private file mapping
+ * executable (execmod); relocated PE sections hit this. Copy the pages to
+ * anonymous memory, which the app may make executable, and move the copy
+ * over the original with one mremap() so that other threads never see the
+ * range unmapped or zeroed.
+ */
+static int remap_anon_exec( void *base, size_t size, int unix_prot )
+{
+    void *copy;
+    int err;
+
+    /* the pages may not be readable yet (e.g. PAGE_NOACCESS -> PAGE_EXECUTE_READ);
+     * use the requested protection without exec, which SELinux allows */
+    if (mprotect( base, size, (unix_prot & ~PROT_EXEC) | PROT_READ )) return -1;
+    copy = mmap( NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0 );
+    if (copy == MAP_FAILED) return -1;
+    memcpy( copy, base, size );
+    if (!mprotect( copy, size, unix_prot ) &&
+        mremap( copy, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, base ) != MAP_FAILED)
+    {
+        WARN( "moved %p-%p to anonymous memory to make it executable\n", base, (char *)base + size - 1 );
+        return 0;
+    }
+    err = errno;
+    munmap( copy, size );
+    errno = err;
+    return -1;
+}
+#endif
+
 /***********************************************************************
  *           mprotect_exec
  *
@@ -2037,7 +2075,13 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
         if (!(unix_prot & PROT_WRITE)) return -1;
     }
 
+#ifdef __ANDROID__
+    if (!mprotect( base, size, unix_prot )) return 0;
+    if ((unix_prot & PROT_EXEC) && errno == EACCES) return remap_anon_exec( base, size, unix_prot );
+    return -1;
+#else
     return mprotect( base, size, unix_prot );
+#endif
 }
 
 
@@ -3251,6 +3295,63 @@ static IMAGE_BASE_RELOCATION *process_relocation_block( char *page, IMAGE_BASE_R
 
 
 /***********************************************************************
+ *           section_vprot_size
+ *
+ * Size of the protected range of a section, as used by the final
+ * protection pass in map_image_into_view.
+ */
+static SIZE_T section_vprot_size( const IMAGE_SECTION_HEADER *sec, SIZE_T align_mask )
+{
+    if (sec->Misc.VirtualSize)
+        return ROUND_SIZE( sec->VirtualAddress, sec->Misc.VirtualSize, align_mask );
+    return ROUND_SIZE( sec->VirtualAddress, sec->SizeOfRawData, align_mask );
+}
+
+
+/***********************************************************************
+ *           section_vprot
+ *
+ * Final vprot of a section, as used by the protection pass in
+ * map_image_into_view.
+ */
+static BYTE section_vprot( const IMAGE_SECTION_HEADER *sec )
+{
+    BYTE vprot = VPROT_COMMITTED;
+
+    if (sec->Characteristics & IMAGE_SCN_MEM_READ)    vprot |= VPROT_READ;
+    if (sec->Characteristics & IMAGE_SCN_MEM_WRITE)   vprot |= VPROT_WRITECOPY;
+    if (sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) vprot |= VPROT_EXEC;
+    return vprot;
+}
+
+
+/***********************************************************************
+ *           reloc_may_write_range
+ *
+ * Whether a base relocation block in dir may write into the image range
+ * [start, end). A block for page RVA p covers [p, p + 0x1000 + 8): an entry
+ * at offset 0xffc can relocate an 8-byte (DIR64) value spilling into the
+ * next page. Blocks are walked with the same bounds checks as the
+ * relocation loop in map_image_into_view.
+ */
+static BOOL reloc_may_write_range( char *base, const IMAGE_DATA_DIRECTORY *dir,
+                                   SIZE_T start, SIZE_T end, SIZE_T total_size )
+{
+    IMAGE_BASE_RELOCATION *rel, *rel_end;
+
+    if (!dir) return FALSE;
+    rel = (IMAGE_BASE_RELOCATION *)(base + dir->VirtualAddress);
+    rel_end = (IMAGE_BASE_RELOCATION *)((char *)rel + dir->Size);
+    while (rel && rel < rel_end - 1 && rel->SizeOfBlock && rel->VirtualAddress < total_size)
+    {
+        if (rel->VirtualAddress < end && rel->VirtualAddress + 0x1000 + 8 > start) return TRUE;
+        rel = (IMAGE_BASE_RELOCATION *)((char *)rel + rel->SizeOfBlock);
+    }
+    return FALSE;
+}
+
+
+/***********************************************************************
  *           map_image_into_view
  *
  * Map an executable (PE format) image into an existing view.
@@ -3448,12 +3549,34 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         TRACE_(module)( "relocating %s dynamic base %lx -> %lx mapped at %p\n", debugstr_us(nt_name),
                         (ULONG_PTR)image_info->base, (ULONG_PTR)image_info->map_addr, ptr );
 
+        dir = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_BASERELOC );
+
+        /* Relocations write into the file-backed sections, giving the VMA an
+         * anon_vma; SELinux execmod then refuses to mprotect it executable and
+         * mprotect_exec falls back to anon-remapping the whole range. Apply the
+         * final protection of non-writable executable sections that no
+         * relocation can touch while their pages are still clean, and before
+         * the ImageBase write below dirties the header page. */
+        for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
+        {
+            SIZE_T size;
+
+            if ((sec[i].Characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_WRITE)) !=
+                IMAGE_SCN_MEM_EXECUTE)
+                continue;
+            size = section_vprot_size( &sec[i], align_mask );
+            if (reloc_may_write_range( ptr, dir, sec[i].VirtualAddress,
+                                       sec[i].VirtualAddress + size, total_size ))
+                continue;
+            set_vprot( view, ptr + sec[i].VirtualAddress, size, section_vprot( &sec[i] ));
+        }
+
         if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
             ((IMAGE_NT_HEADERS64 *)nt)->OptionalHeader.ImageBase = image_info->map_addr;
         else
             ((IMAGE_NT_HEADERS32 *)nt)->OptionalHeader.ImageBase = image_info->map_addr;
 
-        if ((dir = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_BASERELOC )))
+        if (dir)
         {
             IMAGE_BASE_RELOCATION *rel = (IMAGE_BASE_RELOCATION *)(ptr + dir->VirtualAddress);
             IMAGE_BASE_RELOCATION *end = (IMAGE_BASE_RELOCATION *)((char *)rel + dir->Size);
@@ -3470,16 +3593,9 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
     {
         SIZE_T size;
-        BYTE vprot = VPROT_COMMITTED;
+        BYTE vprot = section_vprot( &sec[i] );
 
-        if (sec[i].Misc.VirtualSize)
-            size = ROUND_SIZE( sec[i].VirtualAddress, sec[i].Misc.VirtualSize, align_mask );
-        else
-            size = ROUND_SIZE( sec[i].VirtualAddress, sec[i].SizeOfRawData, align_mask );
-
-        if (sec[i].Characteristics & IMAGE_SCN_MEM_READ)    vprot |= VPROT_READ;
-        if (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)   vprot |= VPROT_WRITECOPY;
-        if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) vprot |= VPROT_EXEC;
+        size = section_vprot_size( &sec[i], align_mask );
 
         if (!set_vprot( view, ptr + sec[i].VirtualAddress, size, vprot ) && (vprot & VPROT_EXEC))
             ERR( "failed to set %08x protection on %s section %.8s, noexec filesystem?\n",
@@ -5457,6 +5573,17 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     {
         base = NULL;
         size = ROUND_SIZE( 0, size, page_mask );
+    }
+
+    /* A fixed address that Windows accepts (< address_space_limit) but a 39-bit host kernel
+     * cannot map (> host_addr_space_limit) would have succeeded on Windows; relocate it instead. */
+    if (base && !is_dos_memory && (type & MEM_RESERVE) && !(type & MEM_REPLACE_PLACEHOLDER) &&
+        is_beyond_limit( base, size, host_addr_space_limit ))
+    {
+        WARN( "relocating fixed allocation %p-%p beyond host limit %p\n",
+              base, (char *)base + size, host_addr_space_limit );
+        base = NULL;
+        size = ROUND_SIZE( 0, *size_ptr, page_mask );
     }
 
     /* Compute the alloc type flags */
