@@ -2255,7 +2255,7 @@ static DEVMODEW *get_virtual_modes( const DEVMODEW *initial, const DEVMODEW *max
         center_modes = !strcmp( env, "359870" );
 
     freqs[1] = devmode_get( initial, DM_DISPLAYFREQUENCY );
-    if (freqs[1] <= 60) freqs[1] = 0;
+    if (freqs[1] <= 1 || freqs[1] == 60) freqs[1] = 0;
 
     if (!(screen_sizes = get_screen_sizes( maximum, host_modes, host_modes_count, &sizes_count ))) return NULL;
     modes = malloc( (2 * ARRAY_SIZE(freqs) * ARRAY_SIZE(depths) * (sizes_count + 2) + 1) * sizeof(*modes) );
@@ -2964,7 +2964,11 @@ static BOOL add_virtual_source( struct device_manager_ctx *ctx )
     if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &current ))
     {
         current = ctx->primary;
-        current.dmDisplayFrequency = 60;
+        if (!(current.dmFields & DM_DISPLAYFREQUENCY) || current.dmDisplayFrequency <= 1)
+        {
+            current.dmFields |= DM_DISPLAYFREQUENCY;
+            current.dmDisplayFrequency = 60;
+        }
         current.dmPelsWidth = initial.dmPelsWidth;
         current.dmPelsHeight = initial.dmPelsHeight;
     }

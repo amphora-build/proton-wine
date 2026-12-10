@@ -1112,6 +1112,7 @@ static void initialize_display_settings( unsigned int width, unsigned int height
 
     if (!using_root)
     {
+        DEVMODEW cur = {.dmSize = sizeof(DEVMODEW)};
         DEVMODEW devmode =
         {
             .dmSize = sizeof(DEVMODEW),
@@ -1119,6 +1120,13 @@ static void initialize_display_settings( unsigned int width, unsigned int height
             .dmPelsWidth = width,
             .dmPelsHeight = height,
         };
+
+        if (EnumDisplaySettingsExW( NULL, ENUM_CURRENT_SETTINGS, &cur, 0 ) &&
+            (cur.dmFields & DM_DISPLAYFREQUENCY) && cur.dmDisplayFrequency > 1)
+        {
+            devmode.dmFields |= DM_DISPLAYFREQUENCY;
+            devmode.dmDisplayFrequency = cur.dmDisplayFrequency;
+        }
 
         /* in virtual desktop mode, set the primary display settings to match desktop size */
         if (ChangeDisplaySettingsExW( NULL, &devmode, 0, flags, NULL ))
