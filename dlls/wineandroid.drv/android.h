@@ -121,6 +121,7 @@ extern int ioctl_set_pointer_capture( BOOL capture );
 extern int ioctl_set_clipboard( const WCHAR *text, size_t bytes );
 extern int ioctl_get_clipboard( WCHAR **out_text, size_t *out_bytes, uint64_t *out_seq );
 extern int ioctl_update_vram_stats( uint64_t current_bytes, uint64_t peak_bytes );
+extern int ioctl_set_cursor_pos( int x, int y );
 extern void device_call_gamepad_rumble( JNIEnv *env, int id, int low, int high, int duration_ms );
 extern void device_call_frame_presented( JNIEnv *env );
 
@@ -192,6 +193,7 @@ extern INT ANDROID_GetKeyNameText( LONG lparam, LPWSTR buffer, INT size );
 extern UINT ANDROID_MapVirtualKeyEx( UINT code, UINT maptype, HKL hkl );
 extern SHORT ANDROID_VkKeyScanEx( WCHAR ch, HKL hkl );
 extern void ANDROID_SetCursor( HWND hwnd, HCURSOR handle );
+extern BOOL ANDROID_SetCursorPos( INT x, INT y );
 extern BOOL ANDROID_ClipCursor( const RECT *clip, BOOL reset );
 extern BOOL ANDROID_CreateDesktop( const WCHAR *name, UINT width, UINT height );
 extern BOOL ANDROID_CreateWindow( HWND hwnd );
@@ -262,6 +264,7 @@ extern jboolean pointer_event( JNIEnv *env, jobject obj, jint win, jint type,
                                jint arg1, jint arg2 );
 extern jboolean keyboard_event( JNIEnv *env, jobject obj, jint win, jint action,
                                 jint keycode, jint state );
+extern jboolean vkey_event( JNIEnv *env, jobject obj, jint win, jint vkey, jboolean down );
 extern jboolean gamepad_connect_jni( JNIEnv *env, jobject obj, jint id, jint vid, jint pid,
                                      jint version, jint bus_type, jint flags, jstring name );
 extern void gamepad_disconnect_jni( JNIEnv *env, jobject obj, jint id );
@@ -312,6 +315,7 @@ union event_data
         enum event_type type;
         HWND            hwnd;
         UINT            lock_state;
+        BOOL            skip_lock_state;
         INPUT           input;
     } kbd;
 };

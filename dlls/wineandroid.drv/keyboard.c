@@ -161,8 +161,8 @@ static const UINT keycode_to_vkey[] =
     VK_LWIN,             /* AKEYCODE_META_LEFT */
     VK_RWIN,             /* AKEYCODE_META_RIGHT */
     0,                   /* AKEYCODE_FUNCTION */
-    0,                   /* AKEYCODE_SYSRQ */
-    0,                   /* AKEYCODE_BREAK */
+    VK_SNAPSHOT,         /* AKEYCODE_SYSRQ */
+    VK_PAUSE,            /* AKEYCODE_BREAK */
     VK_HOME,             /* AKEYCODE_MOVE_HOME */
     VK_END,              /* AKEYCODE_MOVE_END */
     VK_INSERT,           /* AKEYCODE_INSERT */
@@ -201,7 +201,7 @@ static const UINT keycode_to_vkey[] =
     VK_ADD,              /* AKEYCODE_NUMPAD_ADD */
     VK_DECIMAL,          /* AKEYCODE_NUMPAD_DOT */
     0,                   /* AKEYCODE_NUMPAD_COMMA */
-    0,                   /* AKEYCODE_NUMPAD_ENTER */
+    VK_RETURN,           /* AKEYCODE_NUMPAD_ENTER */
     0,                   /* AKEYCODE_NUMPAD_EQUALS */
     0,                   /* AKEYCODE_NUMPAD_LEFT_PAREN */
     0,                   /* AKEYCODE_NUMPAD_RIGHT_PAREN */
@@ -376,7 +376,7 @@ static const WORD vkey_to_scancode[] =
     0x7e,  /* VK_SEPARATOR */
     0x4a,  /* VK_SUBTRACT */
     0x53,  /* VK_DECIMAL */
-    0135,  /* VK_DIVIDE */
+    0x135, /* VK_DIVIDE */
     0x3b,  /* VK_F1 */
     0x3c,  /* VK_F2 */
     0x3d,  /* VK_F3 */
@@ -708,28 +708,74 @@ void update_keyboard_lock_state( WORD vkey, UINT state )
 jboolean keyboard_event( JNIEnv *env, jobject obj, jint win, jint action, jint keycode, jint state )
 {
     union event_data data;
+    WORD vkey, scan;
 
     if ((unsigned int)keycode >= ARRAY_SIZE( keycode_to_vkey ) ||
         !keycode_to_vkey[keycode])
     {
-        p__android_log_print( ANDROID_LOG_WARN, "wine",
-                              "keyboard_event: win %x code %u unmapped key, ignoring", win, keycode );
+        TRACE( "win %x code %u unmapped key, ignoring\n", win, keycode );
         return JNI_FALSE;
     }
+    vkey = keycode_to_vkey[keycode];
+    scan = vkey_to_scancode[vkey];
+    memset( &data, 0, sizeof(data) );
     data.type = KEYBOARD_EVENT;
     data.kbd.hwnd = LongToHandle( win );
     data.kbd.lock_state           = state;
+    data.kbd.skip_lock_state      = FALSE;
     data.kbd.input.type           = INPUT_KEYBOARD;
-    data.kbd.input.ki.wVk         = keycode_to_vkey[keycode];
-    data.kbd.input.ki.wScan       = vkey_to_scancode[data.kbd.input.ki.wVk];
+    data.kbd.input.ki.wVk         = vkey;
+    data.kbd.input.ki.wScan       = scan & 0xff;
     data.kbd.input.ki.time        = 0;
     data.kbd.input.ki.dwExtraInfo = 0;
-    data.kbd.input.ki.dwFlags     = (data.kbd.input.ki.wScan & 0x100) ? KEYEVENTF_EXTENDEDKEY : 0;
+    data.kbd.input.ki.dwFlags     = ((scan & 0x100) || vkey == VK_RSHIFT) ? KEYEVENTF_EXTENDEDKEY : 0;
     if (action == AKEY_EVENT_ACTION_UP) data.kbd.input.ki.dwFlags |= KEYEVENTF_KEYUP;
 
-    p__android_log_print( ANDROID_LOG_INFO, "wine",
-                          "keyboard_event: win %x code %u vkey %x scan %x meta %x",
-                          win, keycode, data.kbd.input.ki.wVk, data.kbd.input.ki.wScan, state );
+    TRACE( "win %x code %u vkey %x scan %x meta %x\n",
+           win, keycode, data.kbd.input.ki.wVk, data.kbd.input.ki.wScan, state );
+    send_event( &data );
+    return JNI_TRUE;
+}
+
+
+/***********************************************************************
+ *           vkey_event
+ *
+ * Direct Windows VK_* JNI callback for virtual KBM controls and gamepad-to-KBM
+ * mapping. Skips Android lock-state sync so synthetic keys never toggle physical
+ * CapsLock/NumLock/ScrollLock. vkey == 0 acts as a capability probe.
+ */
+jboolean vkey_event( JNIEnv *env, jobject obj, jint win, jint vkey, jboolean down )
+{
+    union event_data data;
+    WORD normalized, scan;
+
+    if (vkey == 0) return JNI_TRUE;
+    if (vkey < 0 || (unsigned int)vkey >= ARRAY_SIZE( vkey_to_scancode )) return JNI_FALSE;
+
+    normalized = (WORD)vkey;
+    switch (normalized)
+    {
+    case VK_SHIFT:   normalized = VK_LSHIFT; break;
+    case VK_CONTROL: normalized = VK_LCONTROL; break;
+    case VK_MENU:    normalized = VK_LMENU; break;
+    }
+    scan = vkey_to_scancode[normalized];
+
+    memset( &data, 0, sizeof(data) );
+    data.type                     = KEYBOARD_EVENT;
+    data.kbd.hwnd                 = LongToHandle( win );
+    data.kbd.lock_state           = 0;
+    data.kbd.skip_lock_state      = TRUE;
+    data.kbd.input.type           = INPUT_KEYBOARD;
+    data.kbd.input.ki.wVk         = normalized;
+    data.kbd.input.ki.wScan       = scan & 0xff;
+    data.kbd.input.ki.time        = 0;
+    data.kbd.input.ki.dwExtraInfo = 0;
+    data.kbd.input.ki.dwFlags     = ((scan & 0x100) || normalized == VK_RSHIFT) ? KEYEVENTF_EXTENDEDKEY : 0;
+    if (!down) data.kbd.input.ki.dwFlags |= KEYEVENTF_KEYUP;
+
+    TRACE( "win %x vkey %x scan %x down %d\n", win, normalized, data.kbd.input.ki.wScan, down ? 1 : 0 );
     send_event( &data );
     return JNI_TRUE;
 }

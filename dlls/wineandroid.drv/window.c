@@ -681,7 +681,8 @@ static int process_events( DWORD mask )
                 TRACE("KEYDOWN hwnd %p vkey %x '%c' scancode %x\n", event->data.kbd.hwnd,
                       event->data.kbd.input.ki.wVk, event->data.kbd.input.ki.wVk,
                       event->data.kbd.input.ki.wScan );
-            update_keyboard_lock_state( event->data.kbd.input.ki.wVk, event->data.kbd.lock_state );
+            if (!event->data.kbd.skip_lock_state)
+                update_keyboard_lock_state( event->data.kbd.input.ki.wVk, event->data.kbd.lock_state );
             NtUserSendHardwareInput( 0, 0, &event->data.kbd.input, 0 );
             break;
 
@@ -1459,6 +1460,17 @@ void ANDROID_SetCursor( HWND hwnd, HCURSOR handle )
     pthread_mutex_unlock( &pointer_capture_mutex );
 
     update_pointer_capture( FALSE );
+}
+
+
+/***********************************************************************
+ *           ANDROID_SetCursorPos
+ */
+BOOL ANDROID_SetCursorPos( INT x, INT y )
+{
+    TRACE( "x=%d y=%d\n", x, y );
+    ioctl_set_cursor_pos( x, y );
+    return TRUE;
 }
 
 

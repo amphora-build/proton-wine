@@ -378,6 +378,7 @@ static const struct user_driver_funcs android_drv_funcs =
     .pMapVirtualKeyEx = ANDROID_MapVirtualKeyEx,
     .pVkKeyScanEx = ANDROID_VkKeyScanEx,
     .pSetCursor = ANDROID_SetCursor,
+    .pSetCursorPos = ANDROID_SetCursorPos,
     .pClipCursor = ANDROID_ClipCursor,
     .pChangeDisplaySettings = ANDROID_ChangeDisplaySettings,
     .pUpdateDisplayDevices = ANDROID_UpdateDisplayDevices,
@@ -420,6 +421,7 @@ static const JNINativeMethod optional_methods[] =
     { "wine_pointer_event", "(IIII)Z", pointer_event },
     { "wine_clipboard_changed", "(Ljava/lang/String;)V", clipboard_changed_jni },
     { "wine_get_vram_stats", "([J)Z", vram_stats_jni },
+    { "wine_vkey_event", "(IIZ)Z", vkey_event },
 };
 
 #define DECL_FUNCPTR(f) typeof(f) * p##f = NULL

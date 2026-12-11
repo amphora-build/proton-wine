@@ -121,6 +121,7 @@ enum android_ioctl
     IOCTL_SET_CLIPBOARD,
     IOCTL_GET_CLIPBOARD,
     IOCTL_UPDATE_VRAM_STATS,
+    IOCTL_SET_CURSOR_POS,
     NB_IOCTLS
 };
 
@@ -306,6 +307,13 @@ struct ioctl_android_vram_stats
     struct ioctl_header hdr;
     uint64_t            current_bytes;
     uint64_t            peak_bytes;
+};
+
+struct ioctl_android_set_cursor_pos
+{
+    struct ioctl_header hdr;
+    int                 x;
+    int                 y;
 };
 
 #define MAX_VRAM_CLIENTS 16
@@ -1265,6 +1273,19 @@ static int updateVramStats_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD 
     return 0;
 }
 
+static int setCursorPos_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_size, ULONG_PTR *ret_size, int *reply_fd )
+{
+    static jmethodID method;
+    jobject object;
+    const struct ioctl_android_set_cursor_pos *req = data;
+
+    if (in_size < sizeof(*req)) return -EINVAL;
+    if (!(object = load_java_method( env, &method, "setCursorPos", "(II)V" ))) return 0;
+    (*env)->CallVoidMethod( env, object, method, req->x, req->y );
+    if ((*env)->ExceptionCheck( env )) (*env)->ExceptionClear( env );
+    return 0;
+}
+
 jboolean vram_stats_jni( JNIEnv *env, jobject obj, jlongArray out )
 {
     jlong vals[2];
@@ -1326,6 +1347,7 @@ static const ioctl_func ioctl_funcs[] =
     setClipboard_ioctl,         /* IOCTL_SET_CLIPBOARD */
     getClipboard_ioctl,         /* IOCTL_GET_CLIPBOARD */
     updateVramStats_ioctl,      /* IOCTL_UPDATE_VRAM_STATS */
+    setCursorPos_ioctl,         /* IOCTL_SET_CURSOR_POS */
 };
 
 static ALooper *looper;
@@ -2164,6 +2186,16 @@ int ioctl_update_vram_stats( uint64_t current_bytes, uint64_t peak_bytes )
     req.current_bytes = current_bytes;
     req.peak_bytes = peak_bytes;
     return android_ioctl( IOCTL_UPDATE_VRAM_STATS, &req, sizeof(req), NULL, NULL, NULL );
+}
+
+int ioctl_set_cursor_pos( int x, int y )
+{
+    struct ioctl_android_set_cursor_pos req;
+
+    memset( &req, 0, sizeof(req) );
+    req.x = x;
+    req.y = y;
+    return android_ioctl( IOCTL_SET_CURSOR_POS, &req, sizeof(req), NULL, NULL, NULL );
 }
 
 void ANDROID_SetDesktopWindow( HWND hwnd )
