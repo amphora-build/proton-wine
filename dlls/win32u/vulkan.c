@@ -1095,7 +1095,9 @@ static VkResult init_physical_device( struct vulkan_physical_device *physical_de
         extensions.has_VK_KHR_external_memory_win32 = 0;
     }
     extensions.has_VK_KHR_win32_keyed_mutex = 0;
-    if (extensions.has_VK_KHR_timeline_semaphore && extensions.has_VK_KHR_external_semaphore_fd)
+    if (extensions.has_VK_KHR_external_memory_win32 &&
+        extensions.has_VK_KHR_timeline_semaphore &&
+        extensions.has_VK_KHR_external_semaphore_fd)
     {
         PFN_vkGetPhysicalDeviceExternalSemaphoreProperties p_get_sem_props =
             instance->p_vkGetPhysicalDeviceExternalSemaphoreProperties ?
@@ -1129,7 +1131,8 @@ static VkResult init_physical_device( struct vulkan_physical_device *physical_de
         }
         else
         {
-            extensions.has_VK_KHR_win32_keyed_mutex = 1;
+            WARN( "Disabling VK_KHR_win32_keyed_mutex: cannot query host external semaphore properties (fn=%p type=%#x)\n",
+                  p_get_sem_props, host_type );
         }
     }
 
@@ -4331,8 +4334,11 @@ static VkResult win32u_vkImportSemaphoreWin32HandleKHR( VkDevice client_device, 
         break;
     case VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT:
     case VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT:
-        if (handle_info->name && !(shared = open_shared_semaphore_from_name( handle_info->name )))
-            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        if (handle_info->name)
+        {
+            if (!(shared = open_shared_semaphore_from_name( handle_info->name )))
+                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        }
         else if (!(shared = handle_info->handle) || NtDuplicateObject( NtCurrentProcess(), shared, NtCurrentProcess(), &shared,
                                                                        0, 0, DUPLICATE_SAME_ATTRIBUTES | DUPLICATE_SAME_ACCESS ))
             return VK_ERROR_INVALID_EXTERNAL_HANDLE;
@@ -4391,6 +4397,7 @@ static VkResult win32u_vkImportSemaphoreWin32HandleKHR( VkDevice client_device, 
         fd_info.flags = handle_info->flags;
         res = device->p_vkImportSemaphoreFdKHR( device->host.device, &fd_info );
     }
+    if (res && fd_info.fd >= 0) close( fd_info.fd );
 
     if (!res)
     {
@@ -4605,8 +4612,11 @@ static VkResult win32u_vkImportFenceWin32HandleKHR( VkDevice client_device, cons
         if (!(local = d3dkmt_open_sync( global, NULL, NULL, 0 ))) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         break;
     case VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT:
-        if (handle_info->name && !(shared = open_shared_semaphore_from_name( handle_info->name )))
-            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        if (handle_info->name)
+        {
+            if (!(shared = open_shared_semaphore_from_name( handle_info->name )))
+                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        }
         else if (!(shared = handle_info->handle) || NtDuplicateObject( NtCurrentProcess(), shared, NtCurrentProcess(), &shared,
                                                                        0, 0, DUPLICATE_SAME_ATTRIBUTES | DUPLICATE_SAME_ACCESS ))
             return VK_ERROR_INVALID_EXTERNAL_HANDLE;
@@ -4629,6 +4639,7 @@ static VkResult win32u_vkImportFenceWin32HandleKHR( VkDevice client_device, cons
         fd_info.fence = fence->obj.host.fence;
         fd_info.flags = handle_info->flags;
         res = device->p_vkImportFenceFdKHR( device->host.device, &fd_info );
+        if (res) close( fd_info.fd );
     }
 
     if (res || handle_info->flags & VK_FENCE_IMPORT_TEMPORARY_BIT)
