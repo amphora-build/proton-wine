@@ -1094,8 +1094,44 @@ static VkResult init_physical_device( struct vulkan_physical_device *physical_de
         WARN( "Cannot export WOW64 memory without VK_EXT_map_memory_placed\n" );
         extensions.has_VK_KHR_external_memory_win32 = 0;
     }
-    extensions.has_VK_KHR_win32_keyed_mutex = extensions.has_VK_KHR_timeline_semaphore &&
-                                              extensions.has_VK_KHR_external_semaphore_fd;
+    extensions.has_VK_KHR_win32_keyed_mutex = 0;
+    if (extensions.has_VK_KHR_timeline_semaphore && extensions.has_VK_KHR_external_semaphore_fd)
+    {
+        PFN_vkGetPhysicalDeviceExternalSemaphoreProperties p_get_sem_props =
+            instance->p_vkGetPhysicalDeviceExternalSemaphoreProperties ?
+            instance->p_vkGetPhysicalDeviceExternalSemaphoreProperties :
+            instance->p_vkGetPhysicalDeviceExternalSemaphorePropertiesKHR;
+        VkExternalSemaphoreHandleTypeFlagBits host_type = get_host_external_semaphore_type();
+
+        if (p_get_sem_props && host_type)
+        {
+            VkSemaphoreTypeCreateInfo sem_type =
+            {
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+            };
+            VkPhysicalDeviceExternalSemaphoreInfo sem_info =
+            {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+                .pNext = &sem_type,
+                .handleType = host_type,
+            };
+            VkExternalSemaphoreProperties sem_props = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+
+            p_get_sem_props( host_physical_device, &sem_info, &sem_props );
+            extensions.has_VK_KHR_win32_keyed_mutex =
+                (sem_props.externalSemaphoreFeatures &
+                 (VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT)) ==
+                (VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT);
+            if (!extensions.has_VK_KHR_win32_keyed_mutex)
+                WARN( "Disabling VK_KHR_win32_keyed_mutex: host timeline semaphore handle type %#x lacks export/import (%#x)\n",
+                      host_type, sem_props.externalSemaphoreFeatures );
+        }
+        else
+        {
+            extensions.has_VK_KHR_win32_keyed_mutex = 1;
+        }
+    }
 
     /* filter out unsupported client device extensions */
 #define USE_VK_EXT(x) client_physical_device->extensions.has_ ## x = extensions.has_ ## x;
@@ -4609,7 +4645,7 @@ static VkResult win32u_vkImportFenceWin32HandleKHR( VkDevice client_device, cons
         fence->global = global;
         fence->local = local;
     }
-    return VK_SUCCESS;
+    return res;
 }
 
 static void get_physical_device_external_fence_properties( struct vulkan_physical_device *physical_device, const VkPhysicalDeviceExternalFenceInfo *client_fence_info,
