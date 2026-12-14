@@ -83,6 +83,7 @@ DECL_FUNCPTR( ASurfaceTransaction_setBuffer );
 DECL_FUNCPTR( ASurfaceTransaction_setGeometry );
 DECL_FUNCPTR( ASurfaceTransaction_setBufferTransparency );
 DECL_FUNCPTR( ASurfaceTransaction_setVisibility );
+DECL_FUNCPTR( ASurfaceTransaction_setZOrder );
 DECL_FUNCPTR( ASurfaceTransaction_setOnComplete );
 DECL_FUNCPTR( ASurfaceTransactionStats_getPreviousReleaseFenceFd );
 DECL_FUNCPTR( ASurfaceTransactionStats_getPresentFenceFd );

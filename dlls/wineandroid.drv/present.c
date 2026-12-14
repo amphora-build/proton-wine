@@ -221,6 +221,7 @@ struct presenter
     pthread_mutex_t  lock;
     ANativeWindow   *window;      /* surface of the client view, NULL while it has none */
     ASurfaceControl *layer;       /* our layer in it */
+    LONG             z;           /* its place among the layers of the client view, 0 until it presents */
     struct swapchain swapchains[MAX_SWAPCHAINS];
     struct frame     shown;       /* given to the compositor and not released yet */
     struct frame     waiting;     /* newest frame not given to the compositor yet (when not PRESENT_FIFO) */
@@ -244,6 +245,7 @@ struct completion
 };
 
 static struct list presenters = LIST_INIT( presenters );
+static LONG top_z;  /* z of the layer that presented last */
 static pthread_mutex_t presenters_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static const struct frame no_frame = { 0, -1, -1, 0 };
@@ -440,6 +442,13 @@ static void submit_frame( struct presenter *presenter, struct frame *frame )
                                                 (swapchain->flags & PRESENT_OPAQUE) ? ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE
                                                                                     : ASURFACE_TRANSACTION_TRANSPARENCY_TRANSLUCENT );
     pASurfaceTransaction_setVisibility( transaction, presenter->layer, ASURFACE_TRANSACTION_VISIBILITY_SHOW );
+    /* a window can have several surfaces (a program that keeps the old one when it switches to or from
+     * fullscreen); as on Windows, what was presented last is what is seen, not the newest layer */
+    if (!presenter->z || presenter->z != ReadNoFence( &top_z ))
+    {
+        presenter->z = InterlockedIncrement( &top_z );
+        pASurfaceTransaction_setZOrder( transaction, presenter->layer, presenter->z );
+    }
     /* in order, one per refresh; without it the compositor drops a frame that a newer one overtakes */
     if (pASurfaceTransaction_setEnableBackPressure)
         pASurfaceTransaction_setEnableBackPressure( transaction, presenter->layer, (swapchain->flags & PRESENT_FIFO) != 0 );
@@ -676,6 +685,7 @@ static void create_layer( struct presenter *presenter )
         LOG( ERROR, "%p: no layer in window %p (not a SurfaceView's surface?)", presenter->hwnd, presenter->window );
         return;
     }
+    presenter->z = 0;
     if (presenter->held_count)
     {
         /* the newest of what was presented meanwhile; it takes the old layer's frame off our hands */
