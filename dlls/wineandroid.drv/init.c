@@ -421,6 +421,7 @@ static const JNINativeMethod optional_methods[] =
     { "wine_pointer_event", "(IIII)Z", pointer_event },
     { "wine_clipboard_changed", "(Ljava/lang/String;)V", clipboard_changed_jni },
     { "wine_get_vram_stats", "([J)Z", vram_stats_jni },
+    { "wine_get_render_api", "([I)Z", render_api_jni },
     { "wine_vkey_event", "(IIZ)Z", vkey_event },
 };
 

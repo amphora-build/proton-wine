@@ -53,8 +53,10 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -105,6 +107,7 @@ static PFN_vkCreateDevice host_vkCreateDevice;
 static PFN_vkGetPhysicalDeviceProperties host_vkGetPhysicalDeviceProperties;
 static PFN_vkGetPhysicalDeviceFeatures2 host_vkGetPhysicalDeviceFeatures2;
 static PFN_vkGetPhysicalDeviceFeatures2KHR host_vkGetPhysicalDeviceFeatures2KHR;
+static PFN_vkEnumeratePhysicalDevices host_vkEnumeratePhysicalDevices;
 
 #define SWAPCHAIN_DEVICE_FUNCS \
     USE_FUNC(vkBindImageMemory) \
@@ -137,6 +140,7 @@ struct device
     struct list       entry;
     VkDevice          handle;
     uint32_t          vendor_id;
+    struct render_info render;        /* what the instance it came from translates */
     BOOL              has_swapchain;
     BOOL              has_present_wait;
     BOOL              has_present_wait2;
@@ -1083,6 +1087,170 @@ static VkResult android_vkEnumerateDeviceExtensionProperties( VkPhysicalDevice p
     return res;
 }
 
+/* Render API
+ *
+ * What a swapchain shows comes from a translation layer, and the layer names itself in the application info of
+ * the instance it creates (the way MangoHud tells them apart): DXVK sets applicationVersion to its instance flags,
+ * where bit 0 is ClientApiIsD3D9 (D3D8 and D3D9), vkd3d-proton is D3D12, Zink is OpenGL, and Damavand is
+ * WineD3D's own Vulkan renderer. Devices find their instance through the physical device they were made from.
+ * A process makes a few instances at most, so a short list of the newest ones does. */
+
+#define RENDER_OWNERS 32
+
+struct render_owner
+{
+    const void        *handle;
+    struct render_info render;
+};
+
+static pthread_mutex_t render_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct render_owner render_instances[RENDER_OWNERS];
+static struct render_owner render_physical_devices[RENDER_OWNERS];
+static unsigned int render_instance_next, render_physical_device_next;
+
+static void render_remember( struct render_owner *owners, unsigned int *next, const void *handle,
+                             const struct render_info *render )
+{
+    pthread_mutex_lock( &render_lock );
+    owners[*next].handle = handle;
+    owners[*next].render = *render;
+    *next = (*next + 1) % RENDER_OWNERS;
+    pthread_mutex_unlock( &render_lock );
+}
+
+/* The newest entry for the handle: a handle can be reused after its object is gone. */
+static struct render_info render_lookup( const struct render_owner *owners, const unsigned int *next, const void *handle )
+{
+    struct render_info render = { RENDER_API_UNKNOWN, RENDER_LAYER_NONE, 0 };
+    unsigned int i, index;
+
+    pthread_mutex_lock( &render_lock );
+    for (i = 1; i <= RENDER_OWNERS; i++)
+    {
+        index = (*next + RENDER_OWNERS - i) % RENDER_OWNERS;
+        if (owners[index].handle != handle) continue;
+        render = owners[index].render;
+        break;
+    }
+    pthread_mutex_unlock( &render_lock );
+    return render;
+}
+
+static struct render_info render_from_application( const VkApplicationInfo *app )
+{
+    struct render_info render = { RENDER_API_VULKAN, RENDER_LAYER_NONE, 0 };
+    const char *engine = app ? app->pEngineName : NULL;
+
+    if (!engine) return render;
+    if (!strcmp( engine, "DXVK" ))
+    {
+        render.api = (app->applicationVersion & 1) ? RENDER_API_D3D9 : RENDER_API_D3D11;
+        render.layer = RENDER_LAYER_DXVK;
+        render.version = app->engineVersion;
+    }
+    else if (!strcmp( engine, "vkd3d" ))
+    {
+        render.api = RENDER_API_D3D12;
+        render.layer = RENDER_LAYER_VKD3D;
+        render.version = app->engineVersion;
+    }
+    else if (!strcmp( engine, "mesa zink" ))
+    {
+        render.api = RENDER_API_OPENGL;
+        render.layer = RENDER_LAYER_ZINK;
+    }
+    else if (!strcmp( engine, "Damavand" ))
+    {
+        render.api = RENDER_API_UNKNOWN;
+        render.layer = RENDER_LAYER_WINED3D;
+    }
+    return render;
+}
+
+/* Which of the Direct3D front ends the process has mapped, as RENDER_API_* bits. Wine maps a PE image from its
+ * file, so its name is in /proc/self/maps; one that had to be copied in is missed, which only costs detail. */
+static unsigned int mapped_d3d_modules( BOOL *wined3d )
+{
+    static const struct { const char *name; int api; } modules[] =
+    {
+        { "ddraw.dll", RENDER_API_DDRAW },
+        { "d3d8.dll", RENDER_API_D3D8 },
+        { "d3d9.dll", RENDER_API_D3D9 },
+        { "d3d10core.dll", RENDER_API_D3D10 },
+        { "d3d11.dll", RENDER_API_D3D11 },
+    };
+    unsigned int mask = 0, i;
+    char line[1024];
+    const char *name;
+    FILE *maps;
+
+    *wined3d = FALSE;
+    if (!(maps = fopen( "/proc/self/maps", "re" ))) return 0;
+    while (fgets( line, sizeof(line), maps ))
+    {
+        size_t len = strlen( line );
+
+        while (len && (line[len - 1] == '\n' || line[len - 1] == ' ')) line[--len] = 0;
+        if (len < 5 || strcasecmp( line + len - 4, ".dll" )) continue;
+        name = (name = strrchr( line, '/' )) ? name + 1 : line;
+        if (!strcasecmp( name, "wined3d.dll" ))
+        {
+            *wined3d = TRUE;
+            continue;
+        }
+        for (i = 0; i < ARRAY_SIZE(modules); i++)
+            if (!strcasecmp( name, modules[i].name )) mask |= 1u << modules[i].api;
+    }
+    fclose( maps );
+    return mask;
+}
+
+/* Fills in what the instance cannot say: D3D8 behind DXVK's D3D9, and whatever runs on WineD3D. */
+static struct render_info render_for_swapchain( const struct device *device )
+{
+    struct render_info render = device->render;
+    unsigned int mask;
+    BOOL wined3d;
+
+    if (render.layer != RENDER_LAYER_ZINK && render.layer != RENDER_LAYER_WINED3D &&
+        !(render.layer == RENDER_LAYER_DXVK && render.api == RENDER_API_D3D9))
+        return render;
+
+    mask = mapped_d3d_modules( &wined3d );
+    if (render.layer == RENDER_LAYER_DXVK)
+    {
+        if (mask & (1u << RENDER_API_D3D8)) render.api = RENDER_API_D3D8;
+        return render;
+    }
+    /* OpenGL that WineD3D draws with is Direct3D to the application; the newest front end it loaded is the one */
+    if (render.layer == RENDER_LAYER_ZINK && !wined3d) return render;
+    render.layer = RENDER_LAYER_WINED3D;
+    render.version = 0;
+    if (mask & (1u << RENDER_API_D3D11)) render.api = RENDER_API_D3D11;
+    else if (mask & (1u << RENDER_API_D3D10)) render.api = RENDER_API_D3D10;
+    else if (mask & (1u << RENDER_API_D3D9)) render.api = RENDER_API_D3D9;
+    else if (mask & (1u << RENDER_API_D3D8)) render.api = RENDER_API_D3D8;
+    else if (mask & (1u << RENDER_API_DDRAW)) render.api = RENDER_API_DDRAW;
+    else render.api = RENDER_API_UNKNOWN;
+    return render;
+}
+
+static VkResult android_vkEnumeratePhysicalDevices( VkInstance instance, uint32_t *count, VkPhysicalDevice *physical_devices )
+{
+    struct render_info render;
+    VkResult res;
+    uint32_t i;
+
+    res = host_vkEnumeratePhysicalDevices( instance, count, physical_devices );
+    if ((res == VK_SUCCESS || res == VK_INCOMPLETE) && physical_devices)
+    {
+        render = render_lookup( render_instances, &render_instance_next, instance );
+        for (i = 0; i < *count; i++)
+            render_remember( render_physical_devices, &render_physical_device_next, physical_devices[i], &render );
+    }
+    return res;
+}
+
 static VkResult android_vkCreateInstance( const VkInstanceCreateInfo *create_info, const VkAllocationCallbacks *allocator,
                                           VkInstance *instance )
 {
@@ -1123,6 +1291,16 @@ static VkResult android_vkCreateInstance( const VkInstanceCreateInfo *create_inf
         hal_vkGetDeviceProcAddr = (void *)host_vkGetInstanceProcAddr( *instance, "vkGetDeviceProcAddr" );
     if (!res && !host_vkGetPhysicalDeviceProperties)
         host_vkGetPhysicalDeviceProperties = (void *)host_vkGetInstanceProcAddr( *instance, "vkGetPhysicalDeviceProperties" );
+    if (!res)
+    {
+        struct render_info render = render_from_application( create_info->pApplicationInfo );
+        render_remember( render_instances, &render_instance_next, *instance, &render );
+        TRACE( "instance %p: engine %s %#x, application version %#x: api %d, layer %d\n", *instance,
+               create_info->pApplicationInfo ? debugstr_a(create_info->pApplicationInfo->pEngineName) : "(none)",
+               create_info->pApplicationInfo ? create_info->pApplicationInfo->engineVersion : 0,
+               create_info->pApplicationInfo ? create_info->pApplicationInfo->applicationVersion : 0,
+               render.api, render.layer );
+    }
     return res;
 }
 
@@ -1218,6 +1396,7 @@ static VkResult android_vkCreateDevice( VkPhysicalDevice physical_device, const 
 
     if (!(device = calloc( 1, sizeof(*device) ))) return VK_SUCCESS;
     device->handle = *ret;
+    device->render = render_lookup( render_physical_devices, &render_physical_device_next, physical_device );
     device->p_vkAllocateMemory = (void *)host_vkGetDeviceProcAddr( device->handle, "vkAllocateMemory" );
     device->p_vkFreeMemory = (void *)host_vkGetDeviceProcAddr( device->handle, "vkFreeMemory" );
     device->p_vkDestroyDevice = (void *)host_vkGetDeviceProcAddr( device->handle, "vkDestroyDevice" );
@@ -2143,6 +2322,7 @@ static VkResult android_vkCreateSwapchainKHR( VkDevice handle, const VkSwapchain
         FIXME( "format %d with %u layers is not supported\n", info->imageFormat, info->imageArrayLayers );
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
+    msg.render = render_for_swapchain( device );
 
     if (!(swapchain = calloc( 1, sizeof(*swapchain) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
     for (i = 0; i < PRESENT_MAX_IMAGES; i++) swapchain->images[i].release_fence = -1;
@@ -2750,6 +2930,7 @@ entry_points[] =
     {"vkEnumerateDeviceExtensionProperties", android_vkEnumerateDeviceExtensionProperties,
      (void **)&host_vkEnumerateDeviceExtensionProperties},
     {"vkCreateDevice", android_vkCreateDevice, (void **)&host_vkCreateDevice},
+    {"vkEnumeratePhysicalDevices", android_vkEnumeratePhysicalDevices, (void **)&host_vkEnumeratePhysicalDevices},
     {"vkGetPhysicalDeviceFeatures2", android_vkGetPhysicalDeviceFeatures2,
      (void **)&host_vkGetPhysicalDeviceFeatures2},
     {"vkGetPhysicalDeviceFeatures2KHR", android_vkGetPhysicalDeviceFeatures2KHR,

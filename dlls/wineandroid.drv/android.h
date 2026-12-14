@@ -164,6 +164,37 @@ enum present_flags
     PRESENT_IMMEDIATE       = 8,  /* overtaken frames complete on GPU render fence, not display VSync */
 };
 
+/* What draws into a swapchain, for the host's performance HUD. The values are the SDK's too
+ * (build.amphora.sdk.internal.driver.RenderApi): append only. */
+enum render_api
+{
+    RENDER_API_UNKNOWN,
+    RENDER_API_VULKAN,
+    RENDER_API_OPENGL,
+    RENDER_API_DDRAW,
+    RENDER_API_D3D8,
+    RENDER_API_D3D9,
+    RENDER_API_D3D10,
+    RENDER_API_D3D11,
+    RENDER_API_D3D12,
+};
+
+enum render_layer
+{
+    RENDER_LAYER_NONE,     /* the application's own Vulkan */
+    RENDER_LAYER_DXVK,
+    RENDER_LAYER_VKD3D,    /* vkd3d-proton */
+    RENDER_LAYER_WINED3D,  /* over OpenGL (Zink) or its own Vulkan renderer */
+    RENDER_LAYER_ZINK,     /* OpenGL */
+};
+
+struct render_info
+{
+    int      api;          /* enum render_api */
+    int      layer;        /* enum render_layer */
+    uint32_t version;      /* the layer's VK_MAKE_API_VERSION, 0 if unknown */
+};
+
 struct present_message
 {
     int      type;
@@ -174,6 +205,7 @@ struct present_message
     int      height;
     int      flags;
     uint64_t present_id;
+    struct render_info render;  /* PRESENT_CREATE */
 };
 
 /* host process side */
@@ -233,6 +265,7 @@ extern void looper_init( JNIEnv *env, jobject obj );
 extern void wine_init_jni( JNIEnv *env, jobject obj );
 extern jint present_drain_jni( JNIEnv *env, jobject obj, jlongArray out );
 extern jboolean vram_stats_jni( JNIEnv *env, jobject obj, jlongArray out );
+extern jboolean render_api_jni( JNIEnv *env, jobject obj, jintArray out );
 extern void desktop_changed( JNIEnv *env, jobject obj, jint width, jint height );
 extern void config_changed( JNIEnv *env, jobject obj, jint dpi );
 extern void clipboard_changed_jni( JNIEnv *env, jobject obj, jstring text );

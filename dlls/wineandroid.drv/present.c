@@ -53,6 +53,7 @@ static int64_t present_ring[PRESENT_RING_SIZE];
 static unsigned int present_ring_head;
 static unsigned int present_ring_count;
 static BOOL present_first_notified;
+static struct render_info present_render;  /* of the swapchain that presented last */
 static int present_first_fd = -1;
 static JNIEnv *present_looper_env;
 
@@ -75,7 +76,7 @@ void present_init( ALooper *looper, JNIEnv *env )
                         present_first_looper_cb, NULL );
 }
 
-static void present_record_frame( void )
+static void present_record_frame( const struct render_info *render )
 {
     struct timespec ts;
     int64_t now_ns;
@@ -84,6 +85,7 @@ static void present_record_frame( void )
     now_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 
     pthread_mutex_lock( &present_stats_lock );
+    present_render = *render;
     present_ring[present_ring_head] = now_ns;
     present_ring_head = (present_ring_head + 1) % PRESENT_RING_SIZE;
     if (present_ring_count < PRESENT_RING_SIZE) present_ring_count++;
@@ -132,6 +134,26 @@ jint present_drain_jni( JNIEnv *env, jobject obj, jlongArray out )
     if (count > 0)
         (*env)->SetLongArrayRegion( env, out, 0, (jsize)count, (const jlong *)tmp );
     return (jint)count;
+}
+
+/* What drew the last frame presented: { api, layer, version }; FALSE while nothing has. */
+jboolean render_api_jni( JNIEnv *env, jobject obj, jintArray out )
+{
+    struct render_info render;
+    jint vals[3];
+
+    pthread_mutex_lock( &present_stats_lock );
+    render = present_render;
+    pthread_mutex_unlock( &present_stats_lock );
+
+    if (out && (*env)->GetArrayLength( env, out ) >= 3)
+    {
+        vals[0] = render.api;
+        vals[1] = render.layer;
+        vals[2] = (jint)render.version;
+        (*env)->SetIntArrayRegion( env, out, 0, 3, vals );
+    }
+    return (render.api || render.layer) ? JNI_TRUE : JNI_FALSE;
 }
 
 /* Both processes: one message, with at most one file descriptor. The descriptor stays the caller's. */
@@ -197,6 +219,7 @@ struct swapchain
     int              width;
     int              height;
     int              flags;
+    struct render_info render;
     AHardwareBuffer *buffers[PRESENT_MAX_IMAGES];
 };
 
@@ -484,7 +507,7 @@ static void handle_frame( struct presenter *presenter, const struct present_mess
         return;
     }
 
-    present_record_frame();
+    present_record_frame( &swapchain->render );
 
     /* Every frame, in order: the compositor queues them and the images run out, which paces the program. */
     if ((swapchain->flags & PRESENT_FIFO) || !presenter->in_flight)
@@ -535,8 +558,9 @@ static int handle_create( struct presenter *presenter, const struct present_mess
     swapchain->width = msg->width;
     swapchain->height = msg->height;
     swapchain->flags = msg->flags;
-    LOG( INFO, "%p: swapchain %d, %d images %dx%d, flags %#x", presenter->hwnd, msg->swapchain, msg->count,
-         msg->width, msg->height, msg->flags );
+    swapchain->render = msg->render;
+    LOG( INFO, "%p: swapchain %d, %d images %dx%d, flags %#x, api %d layer %d %#x", presenter->hwnd, msg->swapchain,
+         msg->count, msg->width, msg->height, msg->flags, msg->render.api, msg->render.layer, msg->render.version );
     return 0;
 
 fail:
