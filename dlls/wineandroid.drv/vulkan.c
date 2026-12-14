@@ -1222,16 +1222,18 @@ static struct render_info render_for_swapchain( const struct device *device )
         if (mask & (1u << RENDER_API_D3D8)) render.api = RENDER_API_D3D8;
         return render;
     }
-    /* OpenGL that WineD3D draws with is Direct3D to the application; the newest front end it loaded is the one */
+    /* OpenGL that WineD3D draws with is Direct3D to the application; the newest front end it loaded is the one.
+     * WineD3D without a front end is no evidence: an adapter probe (wgpu's DX12 one) loads it alongside OpenGL. */
     if (render.layer == RENDER_LAYER_ZINK && !wined3d) return render;
-    render.layer = RENDER_LAYER_WINED3D;
-    render.version = 0;
     if (mask & (1u << RENDER_API_D3D11)) render.api = RENDER_API_D3D11;
     else if (mask & (1u << RENDER_API_D3D10)) render.api = RENDER_API_D3D10;
     else if (mask & (1u << RENDER_API_D3D9)) render.api = RENDER_API_D3D9;
     else if (mask & (1u << RENDER_API_D3D8)) render.api = RENDER_API_D3D8;
     else if (mask & (1u << RENDER_API_DDRAW)) render.api = RENDER_API_DDRAW;
+    else if (render.layer == RENDER_LAYER_ZINK) return render;
     else render.api = RENDER_API_UNKNOWN;
+    render.layer = RENDER_LAYER_WINED3D;
+    render.version = 0;
     return render;
 }
 
