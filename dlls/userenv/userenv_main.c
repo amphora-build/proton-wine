@@ -697,3 +697,153 @@ HRESULT WINAPI CreateAppContainerProfile(PCWSTR container_name, PCWSTR display_n
 
     return E_NOTIMPL;
 }
+
+static UINT32 sha256_rotr(UINT32 x, unsigned int n)
+{
+    return (x >> n) | (x << (32 - n));
+}
+
+static void sha256_compress(UINT32 state[8], const BYTE block[64])
+{
+    static const UINT32 k[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    };
+    UINT32 w[64], a, b, c, d, e, f, g, h;
+    unsigned int i;
+
+    for (i = 0; i < 16; i++)
+    {
+        w[i] = ((UINT32)block[i * 4] << 24) |
+               ((UINT32)block[i * 4 + 1] << 16) |
+               ((UINT32)block[i * 4 + 2] << 8) |
+               (UINT32)block[i * 4 + 3];
+    }
+    for (i = 16; i < 64; i++)
+    {
+        UINT32 s0 = sha256_rotr(w[i - 15], 7) ^ sha256_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        UINT32 s1 = sha256_rotr(w[i - 2], 17) ^ sha256_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+
+    a = state[0]; b = state[1]; c = state[2]; d = state[3];
+    e = state[4]; f = state[5]; g = state[6]; h = state[7];
+
+    for (i = 0; i < 64; i++)
+    {
+        UINT32 s1 = sha256_rotr(e, 6) ^ sha256_rotr(e, 11) ^ sha256_rotr(e, 25);
+        UINT32 ch = (e & f) ^ ((~e) & g);
+        UINT32 temp1 = h + s1 + ch + k[i] + w[i];
+        UINT32 s0 = sha256_rotr(a, 2) ^ sha256_rotr(a, 13) ^ sha256_rotr(a, 22);
+        UINT32 maj = (a & b) ^ (a & c) ^ (b & c);
+        UINT32 temp2 = s0 + maj;
+
+        h = g; g = f; f = e; e = d + temp1;
+        d = c; c = b; b = a; a = temp1 + temp2;
+    }
+
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+}
+
+static void sha256_hash(const BYTE *data, SIZE_T len, BYTE out[32])
+{
+    UINT32 state[8] = {
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    };
+    BYTE tail[64];
+    UINT64 bit_len = (UINT64)len * 8;
+    SIZE_T off = 0, rem;
+    unsigned int i;
+
+    while (len - off >= 64)
+    {
+        sha256_compress(state, data + off);
+        off += 64;
+    }
+
+    rem = len - off;
+    memset(tail, 0, sizeof(tail));
+    if (rem)
+        memcpy(tail, data + off, rem);
+    tail[rem] = 0x80;
+
+    if (rem >= 56)
+    {
+        sha256_compress(state, tail);
+        memset(tail, 0, sizeof(tail));
+    }
+
+    for (i = 0; i < 8; i++)
+        tail[56 + i] = (BYTE)(bit_len >> (56 - i * 8));
+    sha256_compress(state, tail);
+
+    for (i = 0; i < 8; i++)
+    {
+        out[i * 4]     = (BYTE)(state[i] >> 24);
+        out[i * 4 + 1] = (BYTE)(state[i] >> 16);
+        out[i * 4 + 2] = (BYTE)(state[i] >> 8);
+        out[i * 4 + 3] = (BYTE)state[i];
+    }
+}
+
+HRESULT WINAPI DeriveAppContainerSidFromAppContainerName(LPCWSTR container_name, PSID *sid)
+{
+    SID_IDENTIFIER_AUTHORITY app_authority = { SECURITY_APP_PACKAGE_AUTHORITY };
+    UNICODE_STRING src, lower;
+    BYTE hash[32];
+    DWORD rids[7];
+    SIZE_T len;
+    NTSTATUS status;
+    unsigned int i;
+
+    TRACE("(%s, %p)\n", debugstr_w(container_name), sid);
+
+    if (!sid)
+        return E_INVALIDARG;
+    *sid = NULL;
+
+    if (!container_name || !*container_name)
+        return E_INVALIDARG;
+
+    len = wcslen(container_name);
+    if (len > 32766)
+        return E_INVALIDARG;
+
+    src.Buffer = (WCHAR *)container_name;
+    src.Length = (USHORT)(len * sizeof(WCHAR));
+    src.MaximumLength = (USHORT)((len + 1) * sizeof(WCHAR));
+
+    status = RtlDowncaseUnicodeString(&lower, &src, TRUE);
+    if (status != STATUS_SUCCESS)
+        return HRESULT_FROM_WIN32(RtlNtStatusToDosError(status));
+
+    sha256_hash((const BYTE *)lower.Buffer, lower.Length, hash);
+    RtlFreeUnicodeString(&lower);
+
+    for (i = 0; i < ARRAY_SIZE(rids); i++)
+    {
+        rids[i] = (DWORD)hash[i * 4] |
+                  ((DWORD)hash[i * 4 + 1] << 8) |
+                  ((DWORD)hash[i * 4 + 2] << 16) |
+                  ((DWORD)hash[i * 4 + 3] << 24);
+    }
+
+    if (!AllocateAndInitializeSid(&app_authority, SECURITY_APP_PACKAGE_RID_COUNT,
+                                  SECURITY_APP_PACKAGE_BASE_RID,
+                                  rids[0], rids[1], rids[2], rids[3],
+                                  rids[4], rids[5], rids[6], sid))
+    {
+        *sid = NULL;
+        return HRESULT_FROM_WIN32(GetLastError());
+    }
+
+    return S_OK;
+}
