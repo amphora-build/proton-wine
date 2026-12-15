@@ -55,7 +55,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(aaudio);
 
-#define AAUDIO_MAX_CHANNELS 8
+#define AAUDIO_MAX_CHANNELS 16
 
 enum aaudio_src_fmt
 {
@@ -86,6 +86,7 @@ struct aaudio_stream
     aaudio_format_t aa_format;
     enum aaudio_src_fmt src_fmt;
     enum aaudio_buffer_mode buf_mode;
+    UINT32 out_channels;
     UINT32 out_frame_bytes;
     int32_t frames_per_burst;
     int32_t target_bursts;
@@ -110,6 +111,8 @@ struct aaudio_stream
     BOOL mute;
     BOOL unity_volume;
     float channel_vols[AAUDIO_MAX_CHANNELS];
+    float mix_l[AAUDIO_MAX_CHANNELS];
+    float mix_r[AAUDIO_MAX_CHANNELS];
 
     int please_quit;     /* atomic */
     int need_reopen;     /* atomic: set by error callback */
@@ -340,6 +343,164 @@ static void wrap_buffer_copy(BYTE *dst, UINT32 dst_offs, UINT32 dst_bytes,
         memcpy(dst + dst_offs, src, src_bytes);
 }
 
+/* Precompute stereo folddown weights for `stream->fmt` once at stream
+ * creation so the RT callback only executes a branchless multiply-accumulate. */
+static void aaudio_init_downmix_matrix(struct aaudio_stream *stream)
+{
+    static const float sqrt1_2 = 0.70710678f;
+    UINT32 ch = stream->fmt->nChannels;
+    UINT32 c;
+
+    memset(stream->mix_l, 0, sizeof(stream->mix_l));
+    memset(stream->mix_r, 0, sizeof(stream->mix_r));
+
+    if (stream->fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE)
+    {
+        DWORD mask = ((const WAVEFORMATEXTENSIBLE *)stream->fmt)->dwChannelMask & 0x0003ffffu;
+        UINT32 bit_count = 0, bit, idx = 0;
+
+        for (bit = 0; bit < 18; bit++)
+            if (mask & (1u << bit)) bit_count++;
+
+        if (bit_count == ch)
+        {
+            for (bit = 0; bit < 18 && idx < AAUDIO_MAX_CHANNELS; bit++)
+            {
+                DWORD pos = 1u << bit;
+                if (!(mask & pos))
+                    continue;
+                switch (pos)
+                {
+                case SPEAKER_FRONT_LEFT:
+                    stream->mix_l[idx] = 1.0f;
+                    break;
+                case SPEAKER_FRONT_RIGHT:
+                    stream->mix_r[idx] = 1.0f;
+                    break;
+                case SPEAKER_FRONT_CENTER:
+                    stream->mix_l[idx] = sqrt1_2;
+                    stream->mix_r[idx] = sqrt1_2;
+                    break;
+                case SPEAKER_LOW_FREQUENCY:
+                case SPEAKER_BACK_CENTER:
+                case SPEAKER_TOP_CENTER:
+                case SPEAKER_TOP_FRONT_CENTER:
+                case SPEAKER_TOP_BACK_CENTER:
+                    stream->mix_l[idx] = 0.5f;
+                    stream->mix_r[idx] = 0.5f;
+                    break;
+                case SPEAKER_BACK_LEFT:
+                case SPEAKER_FRONT_LEFT_OF_CENTER:
+                case SPEAKER_SIDE_LEFT:
+                case SPEAKER_TOP_FRONT_LEFT:
+                case SPEAKER_TOP_BACK_LEFT:
+                    stream->mix_l[idx] = sqrt1_2;
+                    break;
+                case SPEAKER_BACK_RIGHT:
+                case SPEAKER_FRONT_RIGHT_OF_CENTER:
+                case SPEAKER_SIDE_RIGHT:
+                case SPEAKER_TOP_FRONT_RIGHT:
+                case SPEAKER_TOP_BACK_RIGHT:
+                    stream->mix_r[idx] = sqrt1_2;
+                    break;
+                }
+                idx++;
+            }
+            return;
+        }
+    }
+
+    if (ch == 1)
+    {
+        stream->mix_l[0] = 1.0f;
+        stream->mix_r[0] = 1.0f;
+    }
+    else if (ch == 2)
+    {
+        stream->mix_l[0] = 1.0f;
+        stream->mix_r[1] = 1.0f;
+    }
+    else if (ch == 3)
+    {
+        stream->mix_l[0] = 1.0f;
+        stream->mix_r[1] = 1.0f;
+        stream->mix_l[2] = sqrt1_2;
+        stream->mix_r[2] = sqrt1_2;
+    }
+    else if (ch == 4)
+    {
+        stream->mix_l[0] = 1.0f;
+        stream->mix_r[1] = 1.0f;
+        stream->mix_l[2] = sqrt1_2;
+        stream->mix_r[3] = sqrt1_2;
+    }
+    else if (ch == 5)
+    {
+        stream->mix_l[0] = 1.0f;
+        stream->mix_r[1] = 1.0f;
+        stream->mix_l[2] = sqrt1_2;
+        stream->mix_r[2] = sqrt1_2;
+        stream->mix_l[3] = sqrt1_2;
+        stream->mix_r[4] = sqrt1_2;
+    }
+    else
+    {
+        /* Standard 5.1 / 7.1 / 7.1.4 positional order:
+         * FL, FR, FC, LFE, then alternating left/right surround/back/top pairs. */
+        stream->mix_l[0] = 1.0f;
+        stream->mix_r[1] = 1.0f;
+        stream->mix_l[2] = sqrt1_2;
+        stream->mix_r[2] = sqrt1_2;
+        stream->mix_l[3] = 0.5f;
+        stream->mix_r[3] = 0.5f;
+        for (c = 4; c < ch && c < AAUDIO_MAX_CHANNELS; c++)
+        {
+            if ((c & 1) == 0)
+                stream->mix_l[c] = sqrt1_2;
+            else
+                stream->mix_r[c] = sqrt1_2;
+        }
+    }
+}
+
+static inline float read_src_sample_f32(enum aaudio_src_fmt fmt, const BYTE *src, UINT32 idx)
+{
+    switch (fmt)
+    {
+    case AA_SRC_F32:
+        return ((const float *)src)[idx];
+    case AA_SRC_S16:
+        return (float)((const int16_t *)src)[idx] * (1.0f / 32768.0f);
+    case AA_SRC_U8:
+        return (float)((int32_t)src[idx] - 128) * (1.0f / 128.0f);
+    case AA_SRC_S24:
+    {
+        const BYTE *p = src + idx * 3;
+        int32_t s = (int32_t)p[0] | ((int32_t)p[1] << 8) | ((int32_t)(int8_t)p[2] * 65536);
+        return (float)s * (1.0f / 8388608.0f);
+    }
+    case AA_SRC_S32:
+        return (float)((const int32_t *)src)[idx] * (1.0f / 2147483648.0f);
+    }
+    return 0.0f;
+}
+
+static inline float clamp_f32(float v)
+{
+    if (v > 1.0f) return 1.0f;
+    if (v < -1.0f) return -1.0f;
+    if (!(v >= -1.0f)) return 0.0f;
+    return v;
+}
+
+static inline int16_t f32_to_i16(float v)
+{
+    float s = v * 32767.0f;
+    if (s > 32767.0f) return 32767;
+    if (s < -32768.0f) return -32768;
+    return (int16_t)s;
+}
+
 /* Convert/copy `frames` contiguous frames from `src` (in Wine's WAVEFORMAT)
  * to `dst` (in AAudio's PCM_I16 or PCM_FLOAT). Runs on AAudio's RT thread:
  * NO Wine calls, NO allocations, NO logging. */
@@ -347,12 +508,56 @@ static void convert_and_scale(const struct aaudio_stream *stream, void *dst,
                               const BYTE *src, UINT32 frames)
 {
     UINT32 ch = stream->fmt->nChannels;
+    UINT32 out_ch = stream->out_channels;
     UINT32 i, c;
     BOOL unity = stream->unity_volume;
 
     if (stream->mute)
     {
         memset(dst, 0, frames * stream->out_frame_bytes);
+        return;
+    }
+
+    if (ch != out_ch)
+    {
+        for (i = 0; i < frames; i++)
+        {
+            float l = 0.0f, r = 0.0f;
+            for (c = 0; c < ch; c++)
+            {
+                float s = read_src_sample_f32(stream->src_fmt, src, i * ch + c);
+                if (!unity)
+                    s *= stream->channel_vols[c];
+                l += s * stream->mix_l[c];
+                r += s * stream->mix_r[c];
+            }
+            l = clamp_f32(l);
+            r = clamp_f32(r);
+
+            if (out_ch == 2)
+            {
+                if (stream->aa_format == AAUDIO_FORMAT_PCM_FLOAT)
+                {
+                    float *out = (float *)dst;
+                    out[i * 2] = l;
+                    out[i * 2 + 1] = r;
+                }
+                else
+                {
+                    int16_t *out = (int16_t *)dst;
+                    out[i * 2] = f32_to_i16(l);
+                    out[i * 2 + 1] = f32_to_i16(r);
+                }
+            }
+            else
+            {
+                float m = 0.5f * (l + r);
+                if (stream->aa_format == AAUDIO_FORMAT_PCM_FLOAT)
+                    ((float *)dst)[i] = m;
+                else
+                    ((int16_t *)dst)[i] = f32_to_i16(m);
+            }
+        }
         return;
     }
 
@@ -494,17 +699,17 @@ static aaudio_data_callback_result_t aaudio_data_cb(AAudioStream *aa_stream, voi
                                                     void *audio_data, int32_t num_frames)
 {
     struct aaudio_stream *stream = user;
-    UINT32 nframes, to_copy = 0, first_frames, src_align, out_align, channels;
+    UINT32 nframes, to_copy = 0, first_frames, src_align, out_align, out_channels;
     BOOL should_wake = FALSE, do_fade_in = FALSE, do_fade_out = FALSE;
 
     if (num_frames <= 0)
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
 
     nframes = (UINT32)num_frames;
-    out_align = stream->out_frame_bytes;
-    channels = stream->fmt->nChannels;
 
     pthread_mutex_lock(&stream->lock);
+    out_align = stream->out_frame_bytes;
+    out_channels = stream->out_channels;
 
     if (stream->playing && stream->held_frames > 0)
     {
@@ -567,11 +772,11 @@ static aaudio_data_callback_result_t aaudio_data_cb(AAudioStream *aa_stream, voi
     pthread_mutex_unlock(&stream->lock);
 
     if (do_fade_in && to_copy > 0)
-        apply_ramp(audio_data, stream->aa_format, channels, 0, min(to_copy, AAUDIO_RAMP_FRAMES), TRUE);
+        apply_ramp(audio_data, stream->aa_format, out_channels, 0, min(to_copy, AAUDIO_RAMP_FRAMES), TRUE);
     if (do_fade_out && to_copy > 0)
     {
         UINT32 ramp = min(to_copy, AAUDIO_RAMP_FRAMES);
-        apply_ramp(audio_data, stream->aa_format, channels, to_copy - ramp, ramp, FALSE);
+        apply_ramp(audio_data, stream->aa_format, out_channels, to_copy - ramp, ramp, FALSE);
     }
 
     if (nframes > to_copy)
@@ -595,14 +800,14 @@ static void aaudio_error_cb(AAudioStream *aa_stream, void *user, aaudio_result_t
     __atomic_store_n(&stream->need_reopen, 1, __ATOMIC_RELEASE);
 }
 
-/* Caller must hold stream->aa_lock and must NOT hold stream->lock. */
-static HRESULT aaudio_open_backend(struct aaudio_stream *stream)
+static HRESULT aaudio_try_open_stream(struct aaudio_stream *stream,
+                                      aaudio_performance_mode_t perf_mode,
+                                      int32_t req_channels,
+                                      AAudioStream **out_stream)
 {
     AAudioStreamBuilder *builder = NULL;
     AAudioStream *s = NULL;
     aaudio_result_t res;
-    aaudio_performance_mode_t perf_mode;
-    int32_t burst, cap, target;
 
     res = AAudio_createStreamBuilder(&builder);
     if (res != AAUDIO_OK || !builder)
@@ -610,6 +815,42 @@ static HRESULT aaudio_open_backend(struct aaudio_stream *stream)
         WARN("AAudio_createStreamBuilder failed: %d\n", res);
         return AUDCLNT_E_DEVICE_INVALIDATED;
     }
+
+    AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
+    AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
+    AAudioStreamBuilder_setPerformanceMode(builder, perf_mode);
+    AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
+    AAudioStreamBuilder_setSampleRate(builder, (int32_t)stream->fmt->nSamplesPerSec);
+    AAudioStreamBuilder_setChannelCount(builder, req_channels);
+    AAudioStreamBuilder_setFormat(builder, stream->aa_format);
+    AAudioStreamBuilder_setDataCallback(builder, aaudio_data_cb, stream);
+    AAudioStreamBuilder_setErrorCallback(builder, aaudio_error_cb, stream);
+
+    res = AAudioStreamBuilder_openStream(builder, &s);
+    AAudioStreamBuilder_delete(builder);
+
+    if (res != AAUDIO_OK || !s)
+    {
+        WARN("AAudioStreamBuilder_openStream failed: %d (rate=%u ch=%d fmt=%d)\n",
+             res, (unsigned)stream->fmt->nSamplesPerSec, req_channels,
+             (int)stream->aa_format);
+        return AUDCLNT_E_UNSUPPORTED_FORMAT;
+    }
+
+    *out_stream = s;
+    return S_OK;
+}
+
+/* Caller must hold stream->aa_lock and must NOT hold stream->lock. */
+static HRESULT aaudio_open_backend(struct aaudio_stream *stream)
+{
+    AAudioStream *s = NULL;
+    aaudio_performance_mode_t perf_mode;
+    aaudio_format_t got_fmt;
+    int32_t burst, cap, target, got_ch = 0;
+    UINT32 client_ch = stream->fmt->nChannels;
+    UINT32 sample_bytes;
+    HRESULT hr;
 
     switch (stream->buf_mode)
     {
@@ -625,36 +866,44 @@ static HRESULT aaudio_open_backend(struct aaudio_stream *stream)
         break;
     }
 
-    AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
-    AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
-    AAudioStreamBuilder_setPerformanceMode(builder, perf_mode);
-    AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
-    AAudioStreamBuilder_setSampleRate(builder, (int32_t)stream->fmt->nSamplesPerSec);
-    AAudioStreamBuilder_setChannelCount(builder, (int32_t)stream->fmt->nChannels);
-    AAudioStreamBuilder_setFormat(builder, stream->aa_format);
-    AAudioStreamBuilder_setDataCallback(builder, aaudio_data_cb, stream);
-    AAudioStreamBuilder_setErrorCallback(builder, aaudio_error_cb, stream);
-
-    res = AAudioStreamBuilder_openStream(builder, &s);
-    AAudioStreamBuilder_delete(builder);
-
-    if (res != AAUDIO_OK || !s)
+    hr = aaudio_try_open_stream(stream, perf_mode, (int32_t)client_ch, &s);
+    if (SUCCEEDED(hr))
     {
-        WARN("AAudioStreamBuilder_openStream failed: %d (rate=%u ch=%u fmt=%d)\n",
-             res, (unsigned)stream->fmt->nSamplesPerSec, (unsigned)stream->fmt->nChannels,
-             (int)stream->aa_format);
-        return AUDCLNT_E_UNSUPPORTED_FORMAT;
+        got_fmt = AAudioStream_getFormat(s);
+        got_ch = AAudioStream_getChannelCount(s);
+        if (got_fmt != stream->aa_format ||
+            (got_ch != (int32_t)client_ch && got_ch != 2 && got_ch != 1))
+        {
+            WARN("AAudio stream format mismatch: got fmt=%d ch=%d, want fmt=%d ch=%u\n",
+                 (int)got_fmt, got_ch, (int)stream->aa_format, (unsigned)client_ch);
+            AAudioStream_close(s);
+            s = NULL;
+            hr = AUDCLNT_E_UNSUPPORTED_FORMAT;
+        }
     }
 
-    if (AAudioStream_getFormat(s) != stream->aa_format ||
-        AAudioStream_getChannelCount(s) != (int32_t)stream->fmt->nChannels)
+    if (FAILED(hr) && hr != AUDCLNT_E_DEVICE_INVALIDATED && client_ch != 2)
     {
-        WARN("AAudio stream format mismatch: got fmt=%d ch=%d, want fmt=%d ch=%u\n",
-             (int)AAudioStream_getFormat(s), AAudioStream_getChannelCount(s),
-             (int)stream->aa_format, (unsigned)stream->fmt->nChannels);
-        AAudioStream_close(s);
-        return AUDCLNT_E_UNSUPPORTED_FORMAT;
+        WARN("Falling back to stereo AAudio output for %u-channel client stream\n",
+             (unsigned)client_ch);
+        hr = aaudio_try_open_stream(stream, perf_mode, 2, &s);
+        if (SUCCEEDED(hr))
+        {
+            got_fmt = AAudioStream_getFormat(s);
+            got_ch = AAudioStream_getChannelCount(s);
+            if (got_fmt != stream->aa_format || (got_ch != 2 && got_ch != 1))
+            {
+                WARN("AAudio stereo fallback mismatch: got fmt=%d ch=%d, want fmt=%d\n",
+                     (int)got_fmt, got_ch, (int)stream->aa_format);
+                AAudioStream_close(s);
+                s = NULL;
+                hr = AUDCLNT_E_UNSUPPORTED_FORMAT;
+            }
+        }
     }
+
+    if (FAILED(hr))
+        return hr;
 
     burst = AAudioStream_getFramesPerBurst(s);
     cap = AAudioStream_getBufferCapacityInFrames(s);
@@ -667,13 +916,20 @@ static HRESULT aaudio_open_backend(struct aaudio_stream *stream)
         AAudioStream_setBufferSizeInFrames(s, target);
     }
 
+    sample_bytes = (stream->aa_format == AAUDIO_FORMAT_PCM_FLOAT) ? sizeof(float) : sizeof(int16_t);
+    pthread_mutex_lock(&stream->lock);
+    stream->out_channels = (UINT32)got_ch;
+    stream->out_frame_bytes = (UINT32)got_ch * sample_bytes;
+    pthread_mutex_unlock(&stream->lock);
+
     stream->aa_stream = s;
     stream->frames_per_burst = burst;
     stream->last_xrun_count = AAudioStream_getXRunCount(s);
 
-    TRACE("opened AAudio stream: rate=%d ch=%d fmt=%d perf=%d burst=%d buf=%d/%d\n",
+    TRACE("opened AAudio stream: rate=%d ch=%d (client=%u) fmt=%d perf=%d burst=%d buf=%d/%d\n",
           AAudioStream_getSampleRate(s),
-          AAudioStream_getChannelCount(s),
+          got_ch,
+          (unsigned)client_ch,
           (int)AAudioStream_getFormat(s),
           (int)AAudioStream_getPerformanceMode(s),
           burst,
@@ -722,6 +978,15 @@ static void aaudio_reopen_backend(struct aaudio_stream *stream)
 
     pthread_mutex_lock(&stream->lock);
     was_playing = stream->playing;
+    /* Drain stale frames accumulated while the backend was disconnected or
+     * suspended (e.g. background SIGSTOP), keeping written_frames monotonic
+     * so IAudioClock::GetPosition never regresses. */
+    stream->lcl_offs_frames = stream->wri_offs_frames;
+    stream->held_frames = 0;
+    stream->consumed_since_wake = 0;
+    stream->in_underrun = FALSE;
+    stream->underrun_counts = FALSE;
+    stream->starved_frames = 0;
     pthread_mutex_unlock(&stream->lock);
 
     if (was_playing)
@@ -868,6 +1133,8 @@ static NTSTATUS aaudio_create_stream(void *args)
         params->result = E_OUTOFMEMORY;
         goto fail;
     }
+    stream->out_channels = stream->fmt->nChannels;
+    aaudio_init_downmix_matrix(stream);
 
     stream->flow = params->flow;
     stream->flags = params->flags;
@@ -1169,6 +1436,7 @@ static NTSTATUS aaudio_timer_loop(void *args)
     while (!__atomic_load_n(&stream->please_quit, __ATOMIC_ACQUIRE))
     {
         HANDLE ev;
+        BOOL suppress_wake;
 
         if (__atomic_load_n(&stream->need_reopen, __ATOMIC_ACQUIRE))
         {
@@ -1215,9 +1483,11 @@ static NTSTATUS aaudio_timer_loop(void *args)
 
         pthread_mutex_lock(&stream->lock);
         ev = stream->event;
+        suppress_wake = __atomic_load_n(&stream->need_reopen, __ATOMIC_ACQUIRE) &&
+                        stream->held_frames >= stream->bufsize_frames;
         pthread_mutex_unlock(&stream->lock);
 
-        if (ev)
+        if (ev && !suppress_wake)
             NtSetEvent(ev, NULL);
 
         if (stream->wake_fd >= 0)
