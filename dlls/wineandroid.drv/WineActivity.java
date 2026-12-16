@@ -73,6 +73,7 @@ public class WineActivity extends Activity
 
     protected TopView top_view;
     protected WineWindow desktop_window;
+    protected WineWindow borderless_window;
     protected WineWindow message_window;
     private PointerIcon current_cursor;
 
@@ -394,6 +395,7 @@ public class WineActivity extends Activity
             visible = false;
             win_map.remove( this );
             if (parent != null) parent.children.remove( this );
+            if (borderless_window == this) borderless_window = null;
             destroy_window_groups();
         }
 
@@ -527,6 +529,17 @@ public class WineActivity extends Activity
                                          client_rect.top - visible_rect.top,
                                          client_rect.right - visible_rect.left,
                                          client_rect.bottom  - visible_rect.top );
+
+            /* Present the first unowned top-level application window as borderless.
+             * Keep Wine's original rectangles for input-coordinate translation.
+             */
+            if (parent == desktop_window && owner == 0 && visible && borderless_window == null)
+            {
+                borderless_window = this;
+                if (window_group.get_content_view() != null)
+                    window_group.get_content_view().setAlpha( 0.0f );
+            }
+            if (this == borderless_window) update_borderless_window_layout();
         }
 
         public void set_parent( WineWindow new_parent )
@@ -590,8 +603,16 @@ public class WineActivity extends Activity
 
         public void get_event_pos( MotionEvent event, int[] pos )
         {
-            pos[0] = Math.round( event.getX() + window_group.getLeft() );
-            pos[1] = Math.round( event.getY() + window_group.getTop() );
+            if (this == borderless_window && top_view.getWidth() > 0 && top_view.getHeight() > 0)
+            {
+                pos[0] = visible_rect.left + Math.round( event.getX() * visible_rect.width() / top_view.getWidth() );
+                pos[1] = visible_rect.top + Math.round( event.getY() * visible_rect.height() / top_view.getHeight() );
+            }
+            else
+            {
+                pos[0] = Math.round( event.getX() + window_group.getLeft() );
+                pos[1] = Math.round( event.getY() + window_group.getTop() );
+            }
         }
     }
 
@@ -784,6 +805,7 @@ public class WineActivity extends Activity
         {
             Log.i( LOGTAG, String.format( "desktop size %dx%d", width, height ));
             wine_desktop_changed( width, height );
+            update_borderless_window_layout();
         }
 
         @Override
@@ -791,6 +813,18 @@ public class WineActivity extends Activity
         {
             // nothing to do
         }
+    }
+
+    private void update_borderless_window_layout()
+    {
+        if (borderless_window == null || top_view == null ||
+            top_view.getWidth() <= 0 || top_view.getHeight() <= 0) return;
+
+        WineWindow win = borderless_window;
+        if (win.window_group != null)
+            win.window_group.set_layout( 0, 0, top_view.getWidth(), top_view.getHeight() );
+        if (win.client_group != null)
+            win.client_group.set_layout( 0, 0, top_view.getWidth(), top_view.getHeight() );
     }
 
     protected WineWindow get_window( int hwnd )
