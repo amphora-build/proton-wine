@@ -2054,6 +2054,7 @@ int ioctl_window_pos_changed( HWND hwnd, const struct window_rects *rects,
 {
     struct ioctl_android_window_pos_changed req;
 
+    memset( &req, 0, sizeof(req) );
     req.hdr.hwnd     = HandleToLong( hwnd );
     req.hdr.opengl   = FALSE;
     req.window_rect  = rects->window;
@@ -2063,8 +2064,8 @@ int ioctl_window_pos_changed( HWND hwnd, const struct window_rects *rects,
     req.flags        = flags;
     req.after        = HandleToLong( after );
     req.owner        = HandleToLong( owner );
-    req.title[0]     = 0;
     req.title_len    = NtUserInternalGetWindowText( hwnd, req.title, sizeof(req.title) / sizeof(req.title[0]) );
+    if (req.title_len < 0) req.title_len = 0;
     return android_ioctl( IOCTL_WINDOW_POS_CHANGED, &req, sizeof(req), NULL, NULL, NULL );
 }
 
