@@ -946,13 +946,14 @@ public class WineActivity extends Activity
                                   final int client_left, final int client_top,
                                   final int client_right, final int client_bottom,
                                   final int visible_left, final int visible_top,
-                                  final int visible_right, final int visible_bottom )
+                                  final int visible_right, final int visible_bottom, final String title )
     {
         final Rect window_rect = new Rect( window_left, window_top, window_right, window_bottom );
         final Rect client_rect = new Rect( client_left, client_top, client_right, client_bottom );
         final Rect visible_rect = new Rect( visible_left, visible_top, visible_right, visible_bottom );
         postToUiThread( new Runnable() {
-            public void run() { window_pos_changed( hwnd, flags, insert_after, owner, style,
+            public void run() { Log.i( LOGTAG, String.format( "window title hwnd %08x: %s", hwnd, title ));
+                                window_pos_changed( hwnd, flags, insert_after, owner, style,
                                                     window_rect, client_rect, visible_rect ); }} );
     }
 }
