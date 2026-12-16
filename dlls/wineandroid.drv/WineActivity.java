@@ -821,6 +821,14 @@ public class WineActivity extends Activity
                 desktop_window = win;
                 top_view.addView( desktop_window.create_whole_view() );
                 desktop_window.client_group.bringToFront();
+
+                /*
+                 * Keep the desktop window and its client group as the parent for
+                 * top-level Wine windows, but make only the desktop's own surface
+                 * transparent. Child game windows remain attached and render above
+                 * it; do not hide the desktop window group itself.
+                 */
+                desktop_window.window_group.get_content_view().setAlpha( 0.0f );
                 desktop_window.window_group.get_content_view().requestFocus();
             }
         }
