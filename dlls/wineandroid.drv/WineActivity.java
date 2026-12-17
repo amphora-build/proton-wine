@@ -536,8 +536,9 @@ public class WineActivity extends Activity
             if (parent == desktop_window && owner == 0 && visible && borderless_window == null)
             {
                 borderless_window = this;
-                if (window_group.get_content_view() != null)
-                    window_group.get_content_view().setAlpha( 0.0f );
+                /* Keep the game window's content view opaque; it may host the
+                 * actual Vulkan/SurfaceTexture presentation path.
+                 */
             }
             if (this == borderless_window) update_borderless_window_layout();
         }
